@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "edged"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "edged-core",
  "edged-macos",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "edged-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "edged-macos",
  "semver",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "edged-macos"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2",
  "futures-channel",

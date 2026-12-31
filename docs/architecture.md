@@ -7,8 +7,8 @@ Edged 2 separates macOS integration, application state, and presentation. These 
 | Crate | Responsibility |
 | --- | --- |
 | `edged-macos` | Screens, Spaces, applications, windows, notifications, permissions, captures, and native window configuration. Uses objc2 internally and exposes Rust types. |
-| `edged-core` | Application state and behavior using `inset-foundation` entities. Owns timers, watchers, and subscriptions. |
-| `edged` | Inset widgets, inset-winui controls, app-owned windows, and rendering of window pictures. |
+| `edged-core` | Application state and behavior using `waft-foundation` entities. Owns timers, watchers, and subscriptions. |
+| `edged` | Waft widgets, waft-winui controls, app-owned windows, and rendering of window pictures. |
 
 Only `edged-macos` may use unsafe code. SkyLight integration uses a private macOS framework, so Space operations need verification when macOS changes.
 
@@ -31,7 +31,7 @@ Entities call `notify` for changed state and emit typed events for transitions. 
 
 ## Interface and native windows
 
-`windows.rs` manages panel, settings, preview, ring, and destination windows. Panel widgets read the desktop model and invoke its operations. Menus use Inset's native platform menu service where they must extend outside the panel.
+`windows.rs` manages panel, settings, preview, ring, and destination windows. It requests each through `Platform::request_view` and observes the views arriving on `WidgetsBinding`; once a view arrives with its native window, `windows.rs` gives it the panel's glass, click-through, or a higher window level through `edged-macos`, then mounts it as a Waft `View`. Panel widgets read the desktop model and invoke its operations. Menus use Waft's native platform menu service where they must extend outside the panel.
 
 The preview renderer imports ScreenCaptureKit's pixel buffer through the winit host's Valo context. This is an explicit host dependency: the imported texture must use the same graphics device as the window that displays it.
 
@@ -39,6 +39,6 @@ Settings demonstrations draw schematic desktops and read a snapshot of the setti
 
 ## Tests
 
-Core tests cover pure model behavior with `AppCell`. The interface's `test_support` module is compiled only for tests and provides a headless rendered view, simulated input, and frame capture. It uses published Inset crates and preserves the source notices for the adapted harness.
+Core tests cover pure model behavior with `AppCell`. The interface's `test_support` module is compiled only for tests and provides a headless rendered view, simulated input, and frame capture. It uses published Waft crates and preserves the source notices for the adapted harness.
 
-See [Contributing](../CONTRIBUTING.md) for commands and [Inset gaps](inset-gaps.md) for remaining platform dependencies.
+See [Contributing](../CONTRIBUTING.md) for commands and [Waft gaps](waft-gaps.md) for remaining platform dependencies.

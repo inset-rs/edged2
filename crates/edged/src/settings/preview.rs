@@ -6,12 +6,12 @@ use edged_core::{
     Chord, Direction, Key, PanelReveal, PreviewTrigger, ResizeCorner, RingZones, Settings, Zone,
 };
 use edged_macos::{Frame, Side};
-use inset::ui::valo::{Point, Rect};
-use inset::ui::{Canvas, FillRule, Paint, PathBuilder};
-use inset::*;
-use inset_animation::{AnimationBehavior, AnimationController, Curves};
-use inset_rendering::CustomPainter;
-use inset_winui::{Button, PathIcon, ToolTip, ToolTipService};
+use waft::ui::valo::{Point, Rect};
+use waft::ui::{Canvas, FillRule, Paint, PathBuilder};
+use waft::*;
+use waft_animation::{AnimationBehavior, AnimationController, Curves};
+use waft_rendering::CustomPainter;
+use waft_winui::{Button, PathIcon, ToolTip, ToolTipService};
 
 use super::{column, muted};
 
@@ -99,7 +99,7 @@ pub(super) struct DesktopPreview {
 pub(super) struct DesktopPreviewState {
     state: StateData<DesktopPreview>,
     ticker: SingleTickerProviderStateMixinData,
-    controller: Option<Handle<AnimationController>>,
+    controller: Option<Ref<AnimationController>>,
 }
 
 impl StatefulWidget for DesktopPreview {
@@ -131,11 +131,7 @@ impl SingleTickerProviderStateMixin for DesktopPreviewState {
 }
 
 impl TickerProviderObject for DesktopPreviewState {
-    fn create_ticker(
-        self: Handle<Self>,
-        app: &mut App,
-        callback: TickerCallback,
-    ) -> Handle<Ticker> {
+    fn create_ticker(self: Handle<Self>, app: &mut App, callback: TickerCallback) -> Ref<Ticker> {
         SingleTickerProviderStateMixin::create_ticker(self, app, callback)
     }
 }
@@ -144,7 +140,7 @@ impl DesktopPreviewState {
     fn replay(self: Handle<Self>, app: &mut App) {
         let config = &self.widget(app).config;
         let animate = config.enabled && !config.reduced_motion;
-        let controller = app.get(self).controller.unwrap();
+        let controller = app.get(self).controller.clone().unwrap();
         controller.set_value(app, if animate { 0.0 } else { 1.0 });
         if animate {
             controller.animate_to(app, 1.0, None, Curves::linear());
@@ -154,10 +150,10 @@ impl DesktopPreviewState {
 
 impl State for DesktopPreviewState {
     type Widget = DesktopPreview;
-    inset::state_accessors!();
+    waft::state_accessors!();
 
     fn init_state(self: Handle<Self>, app: &mut App) {
-        let controller = AnimationController::create(
+        let controller = AnimationController::new(
             app,
             Some(0.0),
             Some(Duration::from_millis(2200)),
@@ -168,7 +164,7 @@ impl State for DesktopPreviewState {
             self,
         );
         ListenableObject::add_listener(
-            controller,
+            *controller,
             app,
             Listener::new(move |app| self.set_state(app, |_| {})),
         );
@@ -183,13 +179,15 @@ impl State for DesktopPreviewState {
     }
 
     fn dispose(self: Handle<Self>, app: &mut App) {
-        app.get(self).controller.unwrap().dispose(app);
+        if let Some(controller) = app.get_mut(self).controller.take() {
+            controller.dispose(app);
+        }
         SingleTickerProviderStateMixin::dispose(self, app);
     }
 
     fn build(self: Handle<Self>, app: &mut App, _: BuildContext) -> WidgetRef {
         let widget = self.widget(app).clone();
-        let progress = app.get(self).controller.unwrap().value(app);
+        let progress = app.get(self).controller.as_ref().unwrap().value(app);
         let painter = DesktopPainter {
             config: widget.config.clone(),
             progress,
@@ -219,7 +217,7 @@ impl State for DesktopPreviewState {
                 .into_widget(),
             );
             let frame = window_frame(&config, phase.window_motion);
-            // Text is laid out by Inset rather than approximated by painted bars.
+            // Text is laid out by Waft rather than approximated by painted bars.
             let mut window_labels = Vec::new();
             if phase.window_opacity > 0.0 {
                 let x = frame.x * width / 100.0;
@@ -556,9 +554,9 @@ impl CustomPainter for DesktopPainter {
             8.0,
             &fill(Color::from_argb(255, 191, 218, 245)),
         );
-        // Inset clipping is visual only; none of this diagram is a platform view.
+        // Waft clipping is visual only; none of this diagram is a platform view.
         canvas.save();
-        canvas.clip_rect(Rect::new(0.0, 0.0, w, h), inset::ui::ClipOp::Intersect);
+        canvas.clip_rect(Rect::new(0.0, 0.0, w, h), waft::ui::ClipOp::Intersect, true);
         let mut wallpaper = PathBuilder::new();
         wallpaper.move_to(Point::new(0.0, h * 0.8));
         wallpaper.line_to(Point::new(w, h * 0.3));
@@ -595,7 +593,7 @@ impl CustomPainter for DesktopPainter {
             canvas.draw_rrect(rect, 5.0, &faded(Color::from_argb(255, 250, 252, 255)));
             for i in 0..3 {
                 canvas.draw_circle(
-                    inset::ui::valo::Point::new(rect.x + 8.0 + i as f32 * 7.0, rect.y + 8.0),
+                    waft::ui::valo::Point::new(rect.x + 8.0 + i as f32 * 7.0, rect.y + 8.0),
                     2.0,
                     &faded(Color::from_argb(255, 183, 196, 213)),
                 );
@@ -684,7 +682,7 @@ struct DemoPhase {
     held: bool,
 }
 
-/// Interpolates one interval of the demonstration using Inset's native curve.
+/// Interpolates one interval of the demonstration using Waft's native curve.
 fn interval(time: f64, start: f64, end: f64) -> f64 {
     Curves::ease_in_out().transform(((time - start) / (end - start)).clamp(0.0, 1.0))
 }

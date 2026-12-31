@@ -38,7 +38,7 @@ The desktop demonstrations illustrate current settings without operating on real
 
 ## Scope
 
-Menu-bar item listing from the original app is intentionally omitted. Current work focuses on windows, Spaces, previews, and window placement. Platform limitations belong in [Inset gaps](inset-gaps.md).
+Menu-bar item listing from the original app is intentionally omitted. Current work focuses on windows, Spaces, previews, and window placement. Platform limitations belong in [Waft gaps](waft-gaps.md).
 
 
 ## Updates

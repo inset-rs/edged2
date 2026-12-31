@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use edged_macos::{Frame, Screen, Side};
-use inset_foundation::{App, Context, Entity, Listener, Timer};
+use waft_foundation::{App, Context, Entity, Listener, Timer};
 
 use crate::desktop::Desktop;
 use crate::settings::Settings;

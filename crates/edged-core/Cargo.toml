@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 edged-macos.workspace = true
-inset-foundation.workspace = true
+waft-foundation.workspace = true
 
 semver = "1"
 serde = { version = "1", features = ["derive"] }

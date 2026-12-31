@@ -17,20 +17,20 @@ path = "src/main.rs"
 [dependencies]
 edged-core.workspace = true
 edged-macos.workspace = true
-inset.workspace = true
-inset-animation.workspace = true
+waft.workspace = true
+waft-animation.workspace = true
 # The preview names its host: the picture's buffer becomes a texture on the host's device.
-inset-embedder-winit.workspace = true
-inset-rendering.workspace = true
-inset-winui.workspace = true
+waft-embedder-winit.workspace = true
+waft-rendering.workspace = true
+waft-winui.workspace = true
 valo-codec-apple.workspace = true
 
-[package.metadata.inset]
+[package.metadata.waft]
 identifier = "app.edged2"
 name = "Edged"
 icon = "assets/icon.png"
 
-[package.metadata.inset.macos]
+[package.metadata.waft.macos]
 # No Dock tile and no menu bar: the panel is the whole interface.
 background_app = true
 
@@ -38,13 +38,11 @@ background_app = true
 workspace = true
 
 [dev-dependencies]
-inset-embedder = "0.4.0"
-inset-foundation.workspace = true
-inset-gestures = "0.4.0"
-inset-painting = "0.4.0"
-inset-scheduler = "0.4.0"
-inset-widgets = "0.4.0"
-inset-test = "0.4.0"
-wgpu = "30"
-pollster = "0.4"
+waft-embedder = { version = "0.18.3", features = ["test-support"] }
+waft-foundation.workspace = true
+waft-gestures = "0.18.3"
+waft-painting = "0.18.3"
+waft-scheduler = "0.18.3"
+waft-widgets = "0.18.3"
+waft-test = "0.18.3"
 png = "0.17"

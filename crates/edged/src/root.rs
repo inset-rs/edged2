@@ -2,7 +2,7 @@
 //! settings say.
 
 use edged_core::Core;
-use inset::{App, BuildContext, IntoWidget, StatelessWidget, WidgetRef};
+use waft::{App, BuildContext, IntoWidget, StatelessWidget, WidgetRef};
 
 use crate::windows::PanelWindows;
 

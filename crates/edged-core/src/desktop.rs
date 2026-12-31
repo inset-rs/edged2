@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use edged_macos::{
     Application, Change, Screen, Space, SpaceId, SpaceKind, Watcher, Window, WindowId,
 };
-use inset_foundation::{App, AsyncApp, Context, Entity, Listener, Subscription, Timer, WeakEntity};
+use waft_foundation::{App, AsyncApp, Context, Entity, Listener, Subscription, Timer, WeakEntity};
 
 use crate::permissions::{Granted, Permission, Permissions};
 

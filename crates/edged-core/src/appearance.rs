@@ -1,7 +1,7 @@
 //! What the system's appearance settings say, kept current.
 
 use edged_macos::AppearanceObserver;
-use inset_foundation::Context;
+use waft_foundation::Context;
 
 /// The accent colour and the motion setting, refreshed when System Settings
 /// announces a change. The light or dark appearance itself reaches the

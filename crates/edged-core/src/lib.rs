@@ -15,7 +15,7 @@ mod shortcut;
 mod updates;
 mod zone;
 
-use inset_foundation::{App, Entity};
+use waft_foundation::{App, Entity};
 
 pub use appearance::Appearance;
 pub use clearing::{Clearing, STRIP_WIDTH};

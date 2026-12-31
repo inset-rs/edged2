@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 
 use edged_core::Core;
 use edged_macos::{Picture, WindowId};
-use inset::{
-    Align, AlignmentGeometry, Animation, AnimationBehavior, AnimationController, App, Border,
-    BorderRadius, BorderRadiusGeometry, BorderSide, BorderStyle, BoxDecoration, BoxFit,
-    BuildContext, ClipRRect, Color, DecoratedBox, EdgeInsetsGeometry, FadeTransition, FontWeight,
-    Handle, ImageInfo, IntoWidget, Listener, MediaQuery, Padding, RawImage,
+use waft::{
+    Align, AlignmentGeometry, AnimationBehavior, AnimationController, App, Border, BorderRadius,
+    BorderRadiusGeometry, BorderSide, BorderStyle, BoxDecoration, BoxFit, BuildContext, ClipRRect,
+    Color, DecoratedBox, EdgeInsetsGeometry, FadeTransition, FontWeight, Handle, ImageInfo,
+    IntoWidget, ListenableObject, Listener, MediaQuery, Padding, RawImage, Ref,
     SingleTickerProviderStateMixin, SingleTickerProviderStateMixinData, SizedBox, Stack, StackFit,
     State, StateData, StatefulWidget, Text, TextOverflow, Ticker, TickerCallback,
     TickerProviderObject, WidgetRef,
 };
-use inset_embedder_winit::WinitPlatform;
+use waft_embedder_winit::WinitPlatform;
 
 use crate::theme::Design;
 
@@ -47,7 +47,7 @@ pub struct PreviewContentState {
     /// is of, its title, and which picture it was made of.
     image: Option<(WindowId, String, Instant, ImageInfo)>,
     /// Runs from nothing to the picture's opacity each time a new picture is drawn.
-    fade: Option<Handle<AnimationController>>,
+    fade: Option<Ref<AnimationController>>,
 }
 
 impl StatefulWidget for PreviewContent {
@@ -80,17 +80,17 @@ impl SingleTickerProviderStateMixin for PreviewContentState {
 }
 
 impl TickerProviderObject for PreviewContentState {
-    fn create_ticker(self: Handle<Self>, app: &mut App, on_tick: TickerCallback) -> Handle<Ticker> {
+    fn create_ticker(self: Handle<Self>, app: &mut App, on_tick: TickerCallback) -> Ref<Ticker> {
         SingleTickerProviderStateMixin::create_ticker(self, app, on_tick)
     }
 }
 
 impl State for PreviewContentState {
     type Widget = PreviewContent;
-    inset::state_accessors!();
+    waft::state_accessors!();
 
     fn init_state(self: Handle<Self>, app: &mut App) {
-        let fade = AnimationController::create(
+        let fade = AnimationController::new(
             app,
             Some(1.0),
             Some(PICTURE_FADE),
@@ -100,7 +100,11 @@ impl State for PreviewContentState {
             AnimationBehavior::Normal,
             self,
         );
-        fade.add_listener(app, Listener::new(move |app| self.set_state(app, |_| {})));
+        ListenableObject::add_listener(
+            *fade,
+            app,
+            Listener::new(move |app| self.set_state(app, |_| {})),
+        );
         app.get_mut(self).fade = Some(fade);
     }
 
@@ -140,8 +144,8 @@ impl State for PreviewContentState {
             return SizedBox::new().into_widget();
         };
         let image = Some(image);
-        let body: WidgetRef = match (image, app.get(self).fade) {
-            (Some(image), Some(fade)) => FadeTransition::new(fade.view())
+        let body: WidgetRef = match (image, app.get(self).fade.as_ref()) {
+            (Some(image), Some(fade)) => FadeTransition::new(fade.erase())
                 .child(
                     RawImage::new(Some(image))
                         .fit(BoxFit::Contain)
@@ -199,11 +203,8 @@ impl State for PreviewContentState {
 /// The picture as an image on the host's device: its buffer sampled where it lies, with
 /// nothing copied. `None` when the host is not the winit one, has no device yet, or
 /// cannot take the buffer.
-fn import_picture(
-    platform: &inset::ui::PlatformRef,
-    picture: &Picture,
-) -> Option<inset::ui::Image> {
-    let images = platform.downcast_ref::<WinitPlatform>()?.image_context()?;
+fn import_picture(platform: &waft::ui::PlatformRef, picture: &Picture) -> Option<waft::ui::Image> {
+    let images = platform.downcast_ref::<WinitPlatform>()?.image_context();
     let texture = valo_codec_apple::import_pixel_buffer(images.device(), picture.buffer()).ok()?;
     images.import_texture(texture, false).ok()
 }
@@ -214,7 +215,7 @@ fn image_of(
     id: WindowId,
     title: String,
     taken: Instant,
-    import: impl FnOnce() -> Option<inset::ui::Image>,
+    import: impl FnOnce() -> Option<waft::ui::Image>,
 ) {
     if let Some((kept_id, _, kept_taken, _)) = &app.get(this).image
         && *kept_id == id
@@ -231,7 +232,7 @@ fn image_of(
         return;
     };
     app.get_mut(this).image = Some((id, title, taken, ImageInfo::new(image)));
-    if another_window && let Some(fade) = app.get(this).fade {
+    if another_window && let Some(fade) = app.get(this).fade.clone() {
         fade.set_value(app, 0.0);
         fade.forward(app, None);
     }

@@ -1,7 +1,7 @@
 //! What the user set about Edged itself, kept across launches.
 
 use edged_macos::Side;
-use inset_foundation::{Context, EventEmitter};
+use waft_foundation::{Context, EventEmitter};
 
 use crate::shortcut::{Chord, Key};
 use crate::zone::{Direction, RingZones, Zone};

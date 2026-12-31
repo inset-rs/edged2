@@ -6,15 +6,19 @@
 //! mark at the head of each group, the current one in the accent; slid out,
 //! the whole line is the target, as a row is.
 
+use std::rc::Rc;
+
 use edged_core::Desktop;
 use edged_macos::{Side, Space, SpaceKind};
-use inset::{
-    AnimatedContainer, App, Border, BorderRadius, BorderSide, BorderStyle, BoxDecoration, Center,
-    Column, CrossAxisAlignment, EdgeInsetsGeometry, Entity, FontWeight, IntoWidget, Listener,
-    MainAxisSize, Padding, SizedBox, Text, WidgetRef,
+use waft::{
+    AnimatedContainer, App, Border, BorderRadius, BorderSide, BorderStyle, BoxDecoration,
+    BuildContext, Builder, Center, Column, CrossAxisAlignment, EdgeInsetsGeometry, Entity,
+    FontWeight, IntoWidget, Listener, MainAxisSize, Offset, Padding, SizedBox, Text, View,
+    WidgetRef,
 };
-use inset_winui::{CommonStates, FluentSymbol, FontIcon};
+use waft_winui::{CommonStates, FluentSymbol, FontIcon};
 
+use crate::menus::MenuAnchor;
 use crate::rows::{self, Tile};
 use crate::theme::{Design, TRANSPARENT};
 
@@ -67,10 +71,36 @@ fn marker(label: &str, current: bool, design: &Design) -> WidgetRef {
         .into_widget()
 }
 
+/// Opens Edged's own menu at the anchor given.
+pub type MenuAction = Rc<dyn Fn(&mut App, MenuAnchor)>;
+
 /// The first line: Edged's own menu behind a "more" mark, reachable in the strip.
-pub fn header(design: Design, menu: Listener, icon_side: Side) -> WidgetRef {
+/// The menu opens below the line, as a pull-down button's does, whether the line
+/// was clicked or pressed from the keyboard.
+pub fn header(design: Design, menu: MenuAction, icon_side: Side) -> WidgetRef {
+    Builder::new(move |_app, context| {
+        let menu = Rc::clone(&menu);
+        let open = Listener::new(move |app: &mut App| {
+            if let Some(anchor) = below(app, context) {
+                menu(app, anchor)
+            }
+        });
+        header_line(design, open, icon_side)
+    })
+    .into_widget()
+}
+
+/// The bottom-left corner of the widget at `context`, in its view.
+fn below(app: &App, context: BuildContext) -> Option<MenuAnchor> {
+    let view = View::maybe_id_of(app, context)?;
+    let line = context.find_render_object(app)?.as_box()?;
+    let at = line.local_to_global(app, Offset::new(0.0, line.size(app).height()), None);
+    Some(MenuAnchor { view, at })
+}
+
+fn header_line(design: Design, open: Listener, icon_side: Side) -> WidgetRef {
     let color = design.palette.secondary_label;
-    let line = CommonStates::new(menu, move |_app, _context, states| {
+    let line = CommonStates::new(open, move |_app, _context, states| {
         let (fill, duration) = rows::plain_fill(states, &design);
         Tile {
             text: SizedBox::new().into_widget(),

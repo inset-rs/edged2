@@ -2,7 +2,7 @@
 //! shown while the keys are still held, so what letting go will do is in view first.
 
 use edged_core::{Core, Mode};
-use inset::{
+use waft::{
     App, Border, BorderRadius, BorderSide, BorderStyle, BoxDecoration, BuildContext, DecoratedBox,
     IntoWidget, MediaQuery, SizedBox, StatelessWidget, WidgetRef,
 };

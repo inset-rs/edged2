@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use edged_core::Appearance;
-use inset::{App, Brightness, Color, Curve, Curves, Entity, FontWeight, TextStyle};
+use waft::{App, Brightness, Color, Curve, Curves, Entity, FontWeight, TextStyle};
 
 /// The system font: the same family the Cupertino kit names, which the
 /// host's font manager resolves to San Francisco on macOS.

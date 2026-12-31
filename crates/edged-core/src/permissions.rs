@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use inset_foundation::{App, Context, EventEmitter, Listener, Timer};
+use waft_foundation::{App, Context, EventEmitter, Listener, Timer};
 
 /// How often to ask again whether access was granted, while it has not been.
 const POLL: Duration = Duration::from_secs(1);

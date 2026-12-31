@@ -13,17 +13,17 @@ use std::time::Duration;
 
 use edged_core::{AppEntry, Desktop, Previews, Rest};
 use edged_macos::{Side, Window};
-use inset::MouseRegion;
-use inset::{
+use waft::MouseRegion;
+use waft::{
     AnimatedContainer, AnimatedOpacity, App, Border, BorderRadius, BorderSide, BorderStyle,
     BoxDecoration, BuildContext, Center, Clip, Color, CrossAxisAlignment, Curve, DecoratedBox,
     EdgeInsetsGeometry, Entity, Expanded, FontWeight, GestureDetector, Image, IntoWidget, KeyRef,
     Listener, Padding, Positioned, RepaintBoundary, Row, SizedBox, Stack, StackFit,
-    StatelessWidget, Text, TextAlign, TextOverflow, ValueKey, WidgetRef,
+    StatelessWidget, Text, TextAlign, TextOverflow, ValueKey, View, WidgetRef,
 };
-use inset_winui::{CommonState, CommonStates, ControlStates};
+use waft_winui::{CommonState, CommonStates, ControlStates};
 
-use crate::menus;
+use crate::menus::{self, MenuAnchor};
 use crate::panel::{PANEL_WIDTH, PanelGeometry, STRIP_WIDTH};
 use crate::theme::{Design, TRANSPARENT};
 
@@ -57,8 +57,8 @@ const BADGE_PAD: f64 = 4.0;
 /// How faint the icon of a minimized window or a hidden application is drawn.
 const DIMMED: f64 = 0.45;
 
-/// Opens a menu for this row.
-pub type SecondaryAction = Rc<dyn Fn(&mut App)>;
+/// Opens a menu for this row, where the secondary click went down.
+pub type SecondaryAction = Rc<dyn Fn(&mut App, MenuAnchor)>;
 /// Hears whether the pointer is on the row.
 pub type HoverAction = Rc<dyn Fn(&mut App, bool)>;
 
@@ -156,7 +156,7 @@ impl StatelessWidget for PanelRow {
         self.key.as_ref()
     }
 
-    fn build(&self, _app: &mut App, _context: BuildContext) -> WidgetRef {
+    fn build(&self, app: &mut App, context: BuildContext) -> WidgetRef {
         let icon = self.icon.clone();
         let badge = self.badge.clone();
         let label = self.label.clone();
@@ -191,12 +191,15 @@ impl StatelessWidget for PanelRow {
             }
             None => line,
         };
-        let line = match self.secondary.clone() {
-            Some(secondary) => GestureDetector::new()
+        let line = match (self.secondary.clone(), View::maybe_id_of(app, context)) {
+            (Some(secondary), Some(view)) => GestureDetector::new()
                 .child(line)
-                .on_secondary_tap_down(Rc::new(move |app, _details| secondary(app)))
+                .on_secondary_tap_down(Rc::new(move |app, details| {
+                    let at = details.global_position;
+                    secondary(app, MenuAnchor { view, at })
+                }))
                 .into_widget(),
-            None => line,
+            _ => line,
         };
         // Its own layer: a change to this line, a hover fill or a ring, repaints this
         // line and not the panel.
@@ -485,10 +488,10 @@ impl Rows {
         .icon(entry.icon.clone())
         .badge(entry.badge.clone())
         .dimmed(entry.application.is_hidden)
-        .secondary(Rc::new(move |app| {
-            menus::application_menu(app, &menu_desktop, &menu_target)
+        .secondary(Rc::new(move |app, anchor| {
+            menus::application_menu(app, anchor, &menu_desktop, &menu_target)
         }))
-        .key(Rc::new(ValueKey::new(entry.application.pid)) as KeyRef)
+        .key(ValueKey::new(entry.application.pid).into())
         .into_widget()
     }
 
@@ -532,11 +535,11 @@ impl Rows {
             .badge(entry.badge.clone())
             .focused(focused)
             .dimmed(window.is_minimized || entry.application.is_hidden)
-            .secondary(Rc::new(move |app: &mut App| {
-                menus::window_menu(app, &menu_desktop, &menu_window, &menu_application)
+            .secondary(Rc::new(move |app: &mut App, anchor| {
+                menus::window_menu(app, anchor, &menu_desktop, &menu_window, &menu_application)
             }))
             .hover(hover)
-            .key(Rc::new(ValueKey::new(window.id)) as KeyRef)
+            .key(ValueKey::new(window.id).into())
             .into_widget()
     }
 }

@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use edged_macos::{CaptureTarget, ModifierObserver, Picture, Window, WindowId};
-use inset_foundation::{App, Context, Entity, Listener, Timer};
+use waft_foundation::{App, Context, Entity, Listener, Timer};
 
 use crate::permissions::Permissions;
 use crate::settings::{PreviewTrigger, Settings};

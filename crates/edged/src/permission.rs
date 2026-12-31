@@ -2,11 +2,11 @@
 //! stays out while it does: a strip cannot say what it needs.
 
 use edged_core::{Permission, Permissions};
-use inset::{
+use waft::{
     App, BuildContext, Column, CrossAxisAlignment, EdgeInsetsGeometry, Entity, FontWeight,
     IntoWidget, Listener, Padding, SizedBox, StatelessWidget, Text, WidgetRef,
 };
-use inset_winui::{Button, ButtonStyle};
+use waft_winui::{Button, ButtonStyle};
 
 use crate::theme::Design;
 

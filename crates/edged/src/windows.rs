@@ -8,19 +8,21 @@
 //! wherever the window the pointer rests on would be and comes forward
 //! without taking the keyboard.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use edged_core::{Core, SettingsRequested};
 use edged_macos::{Screen, Side};
-use inset::{
-    App, Brightness, BuildContext, FrameCallback, Handle, IntoWidget, KeyRef, MediaQuery,
-    PageRoute, PageRouteBuilder, Rect, RouteSettingsRef, SchedulerBinding, State, StateData,
-    StatefulWidget, StatelessWidget, Subscription, ValueKey, ViewCollection, WidgetRef, WidgetsApp,
-    Window, WindowBackground, WindowConfig, WindowLevel, WindowRef,
+use waft::{
+    App, Brightness, BuildContext, FrameCallback, Handle, IntoWidget, MediaQuery, PageRouteBuilder,
+    Rect, RequestId, RouteSettingsRef, SchedulerBinding, State, StateData, StatefulWidget,
+    StatelessWidget, Subscription, ValueKey, View, ViewCollection, ViewError, ViewId, ViewRef,
+    WidgetRef, WidgetsApp, WidgetsBinding, WidgetsBindingObserverObject, WidgetsBindingObserverRef,
+    WindowBackground, WindowConfig, WindowLevel, WindowRef,
 };
-use inset_winui::{AccentPalette, Theme, ThemeScope};
+use waft_embedder_winit::WinitPlatform;
+use waft_winui::{AccentPalette, Theme, ThemeScope};
 
 use crate::panel::{self, EdgePanel, Layout};
 use crate::preview::{self, PreviewContent};
@@ -36,33 +38,97 @@ pub struct PanelWindows {
     pub side: Side,
 }
 
+/// A window the host has made for Edged: its view and native window handle.
+struct ManagedWindow {
+    view: ViewRef,
+    window: WindowRef,
+}
+
 /// One screen's panel window, at one edge of it.
 struct Panel {
     display_id: u32,
     side: Side,
-    window: WindowRef,
+    managed: ManagedWindow,
 }
 
+/// A window request waiting on the host to deliver its view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKind {
+    Panel { display_id: u32, side: Side },
+    Preview,
+    Ring,
+    Target,
+    Settings,
+}
+
+impl WindowKind {
+    fn label(self) -> &'static str {
+        match self {
+            WindowKind::Panel { .. } => "panel",
+            WindowKind::Preview => "preview",
+            WindowKind::Ring | WindowKind::Target => "overlay",
+            WindowKind::Settings => "settings",
+        }
+    }
+
+    fn initial_data(self) -> String {
+        match self {
+            WindowKind::Panel { display_id, side } => {
+                let side = match side {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                format!("panel:{display_id}:{side}")
+            }
+            WindowKind::Preview => "preview".to_owned(),
+            WindowKind::Ring => "ring".to_owned(),
+            WindowKind::Target => "target".to_owned(),
+            WindowKind::Settings => "settings".to_owned(),
+        }
+    }
+
+    fn parse(data: &str) -> Option<WindowKind> {
+        match data {
+            "preview" => Some(WindowKind::Preview),
+            "ring" => Some(WindowKind::Ring),
+            "target" => Some(WindowKind::Target),
+            "settings" => Some(WindowKind::Settings),
+            _ => {
+                let rest = data.strip_prefix("panel:")?;
+                let (id, side) = rest.split_once(':')?;
+                let display_id = id.parse().ok()?;
+                let side = match side {
+                    "left" => Side::Left,
+                    "right" => Side::Right,
+                    _ => return None,
+                };
+                Some(WindowKind::Panel { display_id, side })
+            }
+        }
+    }
+}
+
+/// Tracks requested and arrived views across screens, overlays, and settings.
 pub struct PanelWindowsState {
     state: StateData<PanelWindows>,
+    observer: Option<WidgetsBindingObserverRef>,
+    pending: HashMap<RequestId, WindowKind>,
     panels: Vec<Panel>,
-    /// Screens whose window the host is still making.
-    opening: HashSet<u32>,
-    preview: Option<WindowRef>,
+    preview: Option<ManagedWindow>,
     /// Where the preview window is, while it is on screen.
     previewing: Option<Rect>,
     following_previews: Option<Subscription>,
     /// The ring's window, made once and kept off screen.
-    ring: Option<WindowRef>,
+    ring: Option<ManagedWindow>,
     /// Whether the ring is on screen.
     ringing: bool,
     /// The window that shows where the ring would put the held window.
-    target: Option<WindowRef>,
+    target: Option<ManagedWindow>,
     /// Where the target window is, while it is on screen.
     targeting: Option<Rect>,
     following_holds: Option<Subscription>,
     /// The settings window, while it is open.
-    settings: Option<WindowRef>,
+    settings: Option<ManagedWindow>,
     settings_requests: Option<Subscription>,
 }
 
@@ -72,8 +138,9 @@ impl StatefulWidget for PanelWindows {
     fn create_state(&self) -> PanelWindowsState {
         PanelWindowsState {
             state: StateData::new(),
+            observer: None,
+            pending: HashMap::new(),
             panels: Vec::new(),
-            opening: HashSet::new(),
             preview: None,
             previewing: None,
             following_previews: None,
@@ -88,25 +155,160 @@ impl StatefulWidget for PanelWindows {
     }
 }
 
+impl WidgetsBindingObserverObject for PanelWindowsState {
+    fn did_add_view(self: Handle<Self>, app: &mut App, view: &ViewRef) {
+        let kind = view
+            .request_id()
+            .and_then(|id| app.get_mut(self).pending.remove(&id))
+            .or_else(|| view.initial_data().as_deref().and_then(WindowKind::parse));
+        let Some(kind) = kind else {
+            return;
+        };
+        let Some(window) = view.window() else {
+            return;
+        };
+        let managed = ManagedWindow {
+            view: Rc::clone(view),
+            window: Rc::clone(&window),
+        };
+        match kind {
+            WindowKind::Panel { display_id, side } => {
+                let wanted = {
+                    let widget = self.widget(app);
+                    widget.side == side && widget.screens.iter().any(|s| s.display_id == display_id)
+                };
+                let exists = app
+                    .get(self)
+                    .panels
+                    .iter()
+                    .any(|p| p.display_id == display_id && p.side == side);
+                if !wanted || exists {
+                    window.close();
+                    return;
+                }
+                dress_panel(&window, side);
+                self.set_state(app, |state| {
+                    state.panels.push(Panel {
+                        display_id,
+                        side,
+                        managed,
+                    });
+                });
+            }
+            WindowKind::Preview => {
+                if let Some(handle) = window.native_handle() {
+                    edged_macos::pass_pointer_through(handle);
+                    // The blur behind the picture, rounded as the picture's frame is,
+                    // so the corners outside the frame show nothing of their own.
+                    edged_macos::install_rounded_backdrop(handle, preview::FRAME_RADIUS);
+                }
+                self.set_state(app, |state| state.preview = Some(managed));
+                follow_preview(self, app);
+            }
+            WindowKind::Ring => {
+                configure_overlay(&window);
+                self.set_state(app, |state| state.ring = Some(managed));
+                follow_hold(self, app);
+            }
+            WindowKind::Target => {
+                configure_overlay(&window);
+                self.set_state(app, |state| state.target = Some(managed));
+                follow_hold(self, app);
+            }
+            WindowKind::Settings => {
+                activate_app(app);
+                window.activate();
+                self.set_state(app, |state| state.settings = Some(managed));
+            }
+        }
+    }
+
+    fn did_remove_view(self: Handle<Self>, app: &mut App, view: ViewId) {
+        let mut changed = false;
+        {
+            let state = app.get_mut(self);
+            let before = state.panels.len();
+            state.panels.retain(|p| p.managed.view.id() != view);
+            changed |= state.panels.len() != before;
+            if state.preview.as_ref().is_some_and(|w| w.view.id() == view) {
+                state.preview = None;
+                state.previewing = None;
+                changed = true;
+            }
+            if state.ring.as_ref().is_some_and(|w| w.view.id() == view) {
+                state.ring = None;
+                state.ringing = false;
+                changed = true;
+            }
+            if state.target.as_ref().is_some_and(|w| w.view.id() == view) {
+                state.target = None;
+                state.targeting = None;
+                changed = true;
+            }
+            if state.settings.as_ref().is_some_and(|w| w.view.id() == view) {
+                state.settings = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.set_state(app, |_| {});
+        }
+    }
+
+    fn did_fail_view_request(
+        self: Handle<Self>,
+        app: &mut App,
+        request: RequestId,
+        error: &ViewError,
+    ) {
+        if let Some(kind) = app.get_mut(self).pending.remove(&request) {
+            eprintln!("edged: {} window: {error}", kind.label());
+        }
+    }
+
+    fn did_request_view_close(self: Handle<Self>, app: &mut App, view: ViewId) -> bool {
+        // The close box closes the settings window for good; the next request makes a new one.
+        let settings_window = app
+            .get(self)
+            .settings
+            .as_ref()
+            .filter(|w| w.view.id() == view)
+            .map(|w| Rc::clone(&w.window));
+        if let Some(window) = settings_window {
+            self.set_state(app, |state| state.settings = None);
+            window.close();
+            return true;
+        }
+        // Edged's own windows other than settings ignore close requests such as ⌘W.
+        let state = app.get(self);
+        state.panels.iter().any(|p| p.managed.view.id() == view)
+            || state.preview.as_ref().is_some_and(|w| w.view.id() == view)
+            || state.ring.as_ref().is_some_and(|w| w.view.id() == view)
+            || state.target.as_ref().is_some_and(|w| w.view.id() == view)
+    }
+}
+
 impl State for PanelWindowsState {
     type Widget = PanelWindows;
-    inset::state_accessors!();
+    waft::state_accessors!();
 
     fn init_state(self: Handle<Self>, app: &mut App) {
+        let observer: WidgetsBindingObserverRef = Rc::new(self);
+        WidgetsBinding::instance(app).add_observer(app, observer.clone());
+        app.get_mut(self).observer = Some(observer);
+
         follow(self, app);
-        open_preview(self, app);
+        request_window(self, app, preview_config(), WindowKind::Preview);
         let previews = self.widget(app).core.previews.clone();
         let following = app.observe(&previews, move |app| follow_preview(self, app));
         app.get_mut(self).following_previews = Some(following);
-        open_overlay(self, app, target_config(), |state, window| {
-            state.target = Some(window)
-        });
-        open_overlay(self, app, ring_config(), |state, window| {
-            state.ring = Some(window)
-        });
+
+        request_window(self, app, target_config(), WindowKind::Target);
+        request_window(self, app, ring_config(), WindowKind::Ring);
         let grab = self.widget(app).core.grab.clone();
         let following = app.observe(&grab, move |app| follow_hold(self, app));
         app.get_mut(self).following_holds = Some(following);
+
         let settings = self.widget(app).core.settings.clone();
         let requests = app.subscribe(&settings, move |app, _: &SettingsRequested| {
             open_settings(self, app)
@@ -122,132 +324,126 @@ impl State for PanelWindowsState {
     }
 
     fn dispose(self: Handle<Self>, app: &mut App) {
+        if let Some(observer) = app.get_mut(self).observer.take() {
+            WidgetsBinding::instance(app).remove_observer(app, &observer);
+        }
         let state = app.get_mut(self);
         state.following_previews.take();
-        for panel in state.panels.drain(..) {
-            panel.window.close();
-        }
-        if let Some(preview) = state.preview.take() {
-            preview.close();
-        }
         state.following_holds.take();
-        if let Some(ring) = state.ring.take() {
-            ring.close();
-        }
-        if let Some(target) = state.target.take() {
-            target.close();
-        }
         state.settings_requests.take();
-        if let Some(settings) = state.settings.take() {
-            settings.close();
+        state.pending.clear();
+        let windows: Vec<WindowRef> = state
+            .panels
+            .drain(..)
+            .map(|panel| panel.managed.window)
+            .chain(state.preview.take().map(|w| w.window))
+            .chain(state.ring.take().map(|w| w.window))
+            .chain(state.target.take().map(|w| w.window))
+            .chain(state.settings.take().map(|w| w.window))
+            .collect();
+        for window in windows {
+            window.close();
         }
     }
 
     fn build(self: Handle<Self>, app: &mut App, _context: BuildContext) -> WidgetRef {
         let core = self.widget(app).core.clone();
-        let windows: Vec<WidgetRef> = app
+        let mut views: Vec<WidgetRef> = app
             .get(self)
             .panels
             .iter()
             .map(|panel| {
-                let key = Rc::new(ValueKey::new(panel.display_id)) as KeyRef;
                 let host = PanelHost {
                     core: core.clone(),
                     display_id: panel.display_id,
                 };
-                Window::new(Rc::clone(&panel.window), per_window_app(host))
-                    .key(key)
+                View::new(Rc::clone(&panel.managed.view), per_window_app(host))
+                    .key(ValueKey::new(panel.display_id).into())
                     .into_widget()
             })
             .collect();
-        let mut windows = windows;
-        if let Some(preview) = app.get(self).preview.clone() {
-            windows.push(
-                Window::new(
-                    preview,
+        if let Some(preview) = &app.get(self).preview {
+            views.push(
+                View::new(
+                    Rc::clone(&preview.view),
                     per_window_app(PreviewContent { core: core.clone() }),
                 )
-                .key(Rc::new(ValueKey::new("preview")) as KeyRef)
+                .key(ValueKey::new("preview").into())
                 .into_widget(),
             );
         }
-        if let Some(target) = app.get(self).target.clone() {
-            windows.push(
-                Window::new(target, per_window_app(TargetContent { core: core.clone() }))
-                    .key(Rc::new(ValueKey::new("target")) as KeyRef)
-                    .into_widget(),
+        if let Some(target) = &app.get(self).target {
+            views.push(
+                View::new(
+                    Rc::clone(&target.view),
+                    per_window_app(TargetContent { core: core.clone() }),
+                )
+                .key(ValueKey::new("target").into())
+                .into_widget(),
             );
         }
-        if let Some(ring) = app.get(self).ring.clone() {
-            windows.push(
-                Window::new(ring, per_window_app(RingContent { core: core.clone() }))
-                    .key(Rc::new(ValueKey::new("ring")) as KeyRef)
-                    .into_widget(),
+        if let Some(ring) = &app.get(self).ring {
+            views.push(
+                View::new(
+                    Rc::clone(&ring.view),
+                    per_window_app(RingContent { core: core.clone() }),
+                )
+                .key(ValueKey::new("ring").into())
+                .into_widget(),
             );
         }
-        if let Some(settings) = app.get(self).settings.clone() {
-            windows.push(
-                Window::new(settings, per_window_app(SettingsHost { core }))
-                    .key(Rc::new(ValueKey::new("settings")) as KeyRef)
-                    .into_widget(),
+        if let Some(settings) = &app.get(self).settings {
+            views.push(
+                View::new(
+                    Rc::clone(&settings.view),
+                    per_window_app(SettingsHost { core }),
+                )
+                .key(ValueKey::new("settings").into())
+                .into_widget(),
             );
         }
-        ViewCollection::new(windows).into_widget()
+        ViewCollection::new(views).into_widget()
     }
 }
 
-/// Makes the preview window, off screen, with clicks going through it.
-fn open_preview(this: Handle<PanelWindowsState>, app: &mut App) {
-    let Some(owner) = app.platform().windowing_owner() else {
-        return;
-    };
-    let future = owner.create(preview_config());
-    drop(app.spawn(async move |cx| {
-        let opened = future.await;
-        cx.update(|app| match opened {
-            Ok(window) => {
-                window.set_close_requested(Some(Rc::new(|| {})));
-                if let Some(handle) = window.native_handle() {
-                    edged_macos::pass_pointer_through(handle);
-                    // The blur behind the picture, rounded as the picture's frame is,
-                    // so the corners outside the frame show nothing of their own.
-                    edged_macos::install_rounded_backdrop(handle, preview::FRAME_RADIUS);
-                }
-                this.set_state(app, |state| state.preview = Some(window));
-                follow_preview(this, app);
-            }
-            Err(error) => eprintln!("edged: preview window: {error}"),
-        });
-    }));
-}
-
-/// Makes one of the hold's windows, off screen, with clicks going through it, and
-/// keeps it where `keep` puts it.
-fn open_overlay(
+/// Asks the host for a new window and records the request until its view arrives.
+fn request_window(
     this: Handle<PanelWindowsState>,
     app: &mut App,
     config: WindowConfig,
-    keep: impl Fn(&mut PanelWindowsState, WindowRef) + 'static,
+    kind: WindowKind,
 ) {
-    let Some(owner) = app.platform().windowing_owner() else {
-        return;
-    };
-    let future = owner.create(config);
-    drop(app.spawn(async move |cx| {
-        let opened = future.await;
-        cx.update(|app| match opened {
-            Ok(window) => {
-                window.set_close_requested(Some(Rc::new(|| {})));
-                if let Some(handle) = window.native_handle() {
-                    edged_macos::pass_pointer_through(handle);
-                    edged_macos::raise_to_pop_up_level(handle);
-                }
-                this.set_state(app, |state| keep(state, window));
-                follow_hold(this, app);
+    let platform = app.platform();
+    match platform.request_view(config, Some(kind.initial_data())) {
+        Ok(request) => {
+            if !already_arrived(app.get(this), kind) {
+                app.get_mut(this).pending.insert(request, kind);
             }
-            Err(error) => eprintln!("edged: overlay window: {error}"),
-        });
-    }));
+        }
+        Err(error) => {
+            eprintln!("edged: {} window: {error}", kind.label());
+        }
+    }
+}
+
+fn already_arrived(state: &PanelWindowsState, kind: WindowKind) -> bool {
+    match kind {
+        WindowKind::Panel { display_id, side } => state
+            .panels
+            .iter()
+            .any(|p| p.display_id == display_id && p.side == side),
+        WindowKind::Preview => state.preview.is_some(),
+        WindowKind::Ring => state.ring.is_some(),
+        WindowKind::Target => state.target.is_some(),
+        WindowKind::Settings => state.settings.is_some(),
+    }
+}
+
+fn configure_overlay(window: &WindowRef) {
+    if let Some(handle) = window.native_handle() {
+        edged_macos::pass_pointer_through(handle);
+        edged_macos::raise_to_pop_up_level(handle);
+    }
 }
 
 /// A window of the hold's: bare, see-through, above everything, on every Space.
@@ -259,11 +455,11 @@ fn overlay_config(title: &str, size: [f64; 2]) -> WindowConfig {
         decorations: false,
         resizable: false,
         level: WindowLevel::AlwaysOnTop,
-        activating: false,
         all_desktops: true,
         background: WindowBackground::Transparent,
         shadow: false,
         visible: false,
+        ..WindowConfig::default()
     }
 }
 
@@ -298,7 +494,7 @@ fn follow_hold(this: Handle<PanelWindowsState>, app: &mut App) {
 }
 
 fn follow_ring(this: Handle<PanelWindowsState>, app: &mut App, origin: Option<(f64, f64)>) {
-    let Some(window) = app.get(this).ring.clone() else {
+    let Some(window) = app.get(this).ring.as_ref().map(|w| Rc::clone(&w.window)) else {
         return;
     };
     let Some(handle) = window.native_handle() else {
@@ -328,7 +524,7 @@ fn follow_ring(this: Handle<PanelWindowsState>, app: &mut App, origin: Option<(f
 }
 
 fn follow_target(this: Handle<PanelWindowsState>, app: &mut App, target: Option<Rect>) {
-    let Some(window) = app.get(this).target.clone() else {
+    let Some(window) = app.get(this).target.as_ref().map(|w| Rc::clone(&w.window)) else {
         return;
     };
     let Some(handle) = window.native_handle() else {
@@ -358,34 +554,35 @@ fn follow_target(this: Handle<PanelWindowsState>, app: &mut App, target: Option<
 
 /// Brings the settings window forward, making it first if there is none.
 fn open_settings(this: Handle<PanelWindowsState>, app: &mut App) {
-    if let Some(window) = app.get(this).settings.clone() {
-        window.show();
+    if let Some(window) = app
+        .get(this)
+        .settings
+        .as_ref()
+        .map(|managed| Rc::clone(&managed.window))
+    {
+        activate_app(app);
+        window.activate();
         return;
     }
-    let Some(owner) = app.platform().windowing_owner() else {
+    if app
+        .get(this)
+        .pending
+        .values()
+        .any(|kind| *kind == WindowKind::Settings)
+    {
         return;
-    };
-    let future = owner.create(settings_config());
-    drop(app.spawn(async move |cx| {
-        let opened = future.await;
-        cx.update(|app| match opened {
-            Ok(window) => {
-                // The close box closes the window for good; the next request makes a new one.
-                let closer = app.to_async();
-                window.set_close_requested(Some(Rc::new(move || {
-                    closer.post(move |app| {
-                        this.set_state(app, |state| {
-                            if let Some(window) = state.settings.take() {
-                                window.close();
-                            }
-                        });
-                    });
-                })));
-                this.set_state(app, |state| state.settings = Some(window));
-            }
-            Err(error) => eprintln!("edged: settings window: {error}"),
-        });
-    }));
+    }
+    request_window(this, app, settings_config(), WindowKind::Settings);
+}
+
+fn activate_app(app: &App) {
+    if let Some(macos) = app
+        .platform()
+        .downcast_ref::<WinitPlatform>()
+        .and_then(WinitPlatform::macos)
+    {
+        macos.activate_application();
+    }
 }
 
 /// The settings window: an ordinary one, since it takes typing and clicks.
@@ -397,11 +594,11 @@ fn settings_config() -> WindowConfig {
         decorations: true,
         resizable: true,
         level: WindowLevel::Normal,
-        activating: true,
         all_desktops: false,
         background: WindowBackground::Solid,
         shadow: true,
         visible: true,
+        ..WindowConfig::default()
     }
 }
 
@@ -414,13 +611,13 @@ fn preview_config() -> WindowConfig {
         decorations: false,
         resizable: false,
         level: WindowLevel::AlwaysOnTop,
-        activating: false,
         all_desktops: true,
         // The blur behind the picture is the panel's own, put in with the window's
         // handle, so that it can be rounded to the picture's frame.
         background: WindowBackground::Transparent,
         shadow: false,
         visible: false,
+        ..WindowConfig::default()
     }
 }
 
@@ -436,7 +633,7 @@ const PREVIEW_MOVE: Duration = Duration::from_millis(140);
 /// as one window following the pointer with nothing blank between; and it
 /// goes off screen when the pointer has left.
 fn follow_preview(this: Handle<PanelWindowsState>, app: &mut App) {
-    let Some(window) = app.get(this).preview.clone() else {
+    let Some(window) = app.get(this).preview.as_ref().map(|w| Rc::clone(&w.window)) else {
         return;
     };
     let Some(handle) = window.native_handle() else {
@@ -477,7 +674,8 @@ fn follow_preview(this: Handle<PanelWindowsState>, app: &mut App) {
     }
     window.set_frame(frame, None);
     app.get_mut(this).previewing = Some(frame);
-    // The frame the picture is drawn in is the next one; the window comes forward after it.
+    // The frame the picture is drawn in is the preview's next one; the window comes
+    // forward after it.
     SchedulerBinding::add_post_frame_callback(
         app,
         FrameCallback::new(move |app, _elapsed| {
@@ -485,6 +683,7 @@ fn follow_preview(this: Handle<PanelWindowsState>, app: &mut App) {
                 edged_macos::fade_in(handle, PREVIEW_FADE);
             }
         }),
+        Some(window.view().id()),
     );
 }
 
@@ -518,52 +717,39 @@ fn close_gone(this: Handle<PanelWindowsState>, app: &mut App, screens: &[Screen]
     if gone.is_empty() {
         return;
     }
+    let mut closing = Vec::new();
     this.set_state(app, |state| {
         for index in gone.into_iter().rev() {
-            state.panels.remove(index).window.close();
+            closing.push(state.panels.remove(index).managed.window);
         }
     });
-}
-
-fn open_new(this: Handle<PanelWindowsState>, app: &mut App, screens: &[Screen], side: Side) {
-    let Some(owner) = app.platform().windowing_owner() else {
-        eprintln!("edged: this host opens no windows, so there is nowhere to put a panel");
-        return;
-    };
-    for screen in screens {
-        let display_id = screen.display_id;
-        let state = app.get(this);
-        let known = state.panels.iter().any(|p| p.display_id == display_id)
-            || state.opening.contains(&display_id);
-        if known {
-            continue;
-        }
-        app.get_mut(this).opening.insert(display_id);
-        let future = owner.create(panel::window_config(screen, side));
-        drop(app.spawn(async move |cx| {
-            let opened = future.await;
-            cx.update(|app| {
-                app.get_mut(this).opening.remove(&display_id);
-                match opened {
-                    Ok(window) => opened_for(this, app, display_id, side, window),
-                    Err(error) => eprintln!("edged: panel window: {error}"),
-                }
-            });
-        }));
+    for window in closing {
+        window.close();
     }
 }
 
-/// Dresses a window the host just made and lists it.
-fn opened_for(
-    this: Handle<PanelWindowsState>,
-    app: &mut App,
-    display_id: u32,
-    side: Side,
-    window: WindowRef,
-) {
-    // The panel has no close box; a close request is what a hotkey like ⌘W
-    // would send, and the panel stays.
-    window.set_close_requested(Some(Rc::new(|| {})));
+fn open_new(this: Handle<PanelWindowsState>, app: &mut App, screens: &[Screen], side: Side) {
+    for screen in screens {
+        let display_id = screen.display_id;
+        let kind = WindowKind::Panel { display_id, side };
+        let exists = {
+            let state = app.get(this);
+            state
+                .panels
+                .iter()
+                .any(|p| p.display_id == display_id && p.side == side)
+                || state.pending.values().any(|pending| *pending == kind)
+        };
+        if exists {
+            continue;
+        }
+        request_window(this, app, panel::window_config(screen, side), kind);
+    }
+}
+
+/// Puts the panel's glass behind a window the host just made and orders it front
+/// without activating the app.
+fn dress_panel(window: &WindowRef, side: Side) {
     let dressed = window.native_handle().is_some_and(|handle| {
         // Above the preview, whichever of the two was shown last.
         edged_macos::raise_to_pop_up_level(handle);
@@ -572,13 +758,7 @@ fn opened_for(
     if !dressed {
         eprintln!("edged: the panel window has no native view to put glass behind");
     }
-    this.set_state(app, |state| {
-        state.panels.push(Panel {
-            display_id,
-            side,
-            window,
-        })
-    });
+    window.show();
 }
 
 /// Every window gets its own navigator and overlay, which the tooltips need,
@@ -588,12 +768,12 @@ fn per_window_app<K>(home: impl IntoWidget<K>) -> WidgetRef {
         .title("Edged")
         .debug_show_checked_mode_banner(false)
         .page_route_builder(|app, settings, builder| {
-            let route = PageRouteBuilder::new(
+            PageRouteBuilder::new(
                 app,
                 Rc::new(move |app, context, _, _| builder(app, context)),
             )
-            .settings(app, RouteSettingsRef::Settings(settings.clone()));
-            PageRoute::as_page_route(route)
+            .settings(app, RouteSettingsRef::Settings(settings.clone()))
+            .into_erased()
         })
         .home(home)
         .into_widget()

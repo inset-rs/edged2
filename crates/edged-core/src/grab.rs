@@ -9,7 +9,7 @@
 //! the same state the gesture does.
 
 use edged_macos::{Frame, Input, InputObserver, Modifiers, Screen, Window, WindowId};
-use inset_foundation::{Context, Entity};
+use waft_foundation::{Context, Entity};
 
 use crate::desktop::Desktop;
 use crate::settings::{ResizeCorner, Settings};

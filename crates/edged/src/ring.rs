@@ -10,13 +10,13 @@ use std::any::Any;
 use std::f32::consts::PI;
 
 use edged_core::{Core, Direction, Mode, RingZones, Zone};
-use inset::ui::valo::{Point, Rect};
-use inset::ui::{Canvas, FillRule, Paint, PaintStyle, PathBuilder, Stroke};
-use inset::{
+use waft::ui::valo::{Point, Rect};
+use waft::ui::{Canvas, FillRule, Paint, PaintStyle, PathBuilder, Stroke};
+use waft::{
     App, BuildContext, Color, CustomPaint, IntoWidget, MediaQuery, Size, SizedBox, StatelessWidget,
     WidgetRef,
 };
-use inset_rendering::CustomPainter;
+use waft_rendering::CustomPainter;
 
 use crate::theme::Design;
 
@@ -159,7 +159,7 @@ fn polar(centre: Point, radius: f32, angle: f32) -> Point {
 }
 
 /// The wedge of a direction's sector, an eighth of the disc centred on the direction.
-fn sector(centre: Point, direction: Direction) -> std::sync::Arc<inset::ui::Path> {
+fn sector(centre: Point, direction: Direction) -> std::sync::Arc<waft::ui::valo::Path> {
     let from = angle_of(direction) - PI / 8.0;
     let step = (PI / 4.0) / ARC_STEPS as f32;
     let mut path = PathBuilder::new();
@@ -175,7 +175,7 @@ fn sector(centre: Point, direction: Direction) -> std::sync::Arc<inset::ui::Path
 }
 
 /// The lines between the sectors, from the hub's clearance to the rim.
-fn separators(centre: Point) -> std::sync::Arc<inset::ui::Path> {
+fn separators(centre: Point) -> std::sync::Arc<waft::ui::valo::Path> {
     let mut path = PathBuilder::new();
     for direction in Direction::CLOCKWISE {
         let angle = angle_of(direction) + PI / 8.0;

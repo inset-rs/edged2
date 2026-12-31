@@ -2,9 +2,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use inset_foundation::{App, Context, Listener, Timer};
 use semver::Version;
 use serde::Deserialize;
+use waft_foundation::{App, Context, Listener, Timer};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ENDPOINT: &str = "https://edged2.app/api/version";

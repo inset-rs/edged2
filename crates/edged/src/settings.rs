@@ -6,12 +6,12 @@ use edged_core::{
     Core, Direction, Key, PanelReveal, Permission, PreviewTrigger, ResizeCorner, Settings, Zone,
 };
 use edged_macos::Side;
-use inset::*;
-use inset_winui::{
+use waft::*;
+use waft_winui::{
     Button, ColumnDefinition, DropDownButton, FluentSymbol, FontIcon, Grid, GridCell, GridLength,
     MenuFlyout, MenuFlyoutItem, NavigationView, NavigationViewBackButtonVisible,
     NavigationViewItem, NavigationViewPaneDisplayMode, RadioButton, RowDefinition, TextBlockStyle,
-    Theme, ThemeScope, ToggleButton, ToggleSwitch,
+    Theme, ThemeResources, ThemeScope, ToggleButton, ToggleSwitch,
 };
 
 use crate::theme::Design;
@@ -63,9 +63,9 @@ pub struct SettingsPagesState {
     /// Changing a ring assignment can replay even when the destination stays the same.
     revision: u64,
     /// One anchored flyout per direction; released with the settings page.
-    ring_menus: Vec<Handle<MenuFlyout>>,
+    ring_menus: Vec<Ref<MenuFlyout>>,
     /// The resize-corner picker uses the same anchored WinUI menu as ring choices.
-    corner_menu: Option<Handle<MenuFlyout>>,
+    corner_menu: Option<Ref<MenuFlyout>>,
 }
 
 impl StatefulWidget for SettingsPages {
@@ -122,7 +122,7 @@ impl SettingsPagesState {
 
 impl State for SettingsPagesState {
     type Widget = SettingsPages;
-    inset::state_accessors!();
+    waft::state_accessors!();
 
     fn init_state(self: Handle<Self>, app: &mut App) {
         let menus = Direction::CLOCKWISE
@@ -184,9 +184,7 @@ impl State for SettingsPagesState {
         };
         let header = column(
             vec![
-                Text::new(heading)
-                    .style(TextBlockStyle::Title.text_style(colors.foreground))
-                    .into_widget(),
+                styled(heading, TextBlockStyle::Title, colors.foreground),
                 muted(description, colors.secondary),
             ],
             8.0,
@@ -306,15 +304,23 @@ fn column(children: Vec<WidgetRef>, spacing: f64) -> WidgetRef {
 }
 
 fn text(value: &str, color: Color) -> WidgetRef {
-    Text::new(value.to_owned())
-        .style(TextBlockStyle::Body.text_style(color))
-        .into_widget()
+    styled(value, TextBlockStyle::Body, color)
 }
 
 fn muted(value: &str, color: Color) -> WidgetRef {
-    Text::new(value.to_owned())
-        .style(TextBlockStyle::Caption.text_style(color))
-        .into_widget()
+    styled(value, TextBlockStyle::Caption, color)
+}
+
+/// Text in one of WinUI's type ramp styles, in the font of the theme around it.
+fn styled(value: &str, block: TextBlockStyle, color: Color) -> WidgetRef {
+    let value = value.to_owned();
+    Builder::new(move |app, context| {
+        let resources = ThemeResources::of(app, context);
+        Text::new(value.clone())
+            .style(block.text_style(&resources, color))
+            .into_widget()
+    })
+    .into_widget()
 }
 
 fn switch(on: bool, set: impl Fn(&mut App, bool) + 'static) -> WidgetRef {
@@ -479,10 +485,11 @@ fn general_page(app: &mut App, core: &Core, colors: Colors) -> WidgetRef {
                         colors,
                     ),
                     Padding::new(EdgeInsetsGeometry::from_ltrb(0.0, 20.0, 0.0, 4.0))
-                        .child(
-                            Text::new("Permissions")
-                                .style(TextBlockStyle::BodyStrong.text_style(colors.foreground)),
-                        )
+                        .child(styled(
+                            "Permissions",
+                            TextBlockStyle::BodyStrong,
+                            colors.foreground,
+                        ))
                         .into_widget(),
                     permission_row(
                         app,
@@ -705,8 +712,12 @@ fn resize_page(
         && settings.resize_enabled
         && !settings.move_chord.is_empty()
         && settings.move_chord == settings.resize_chord;
-    let menu = app.get(owner).corner_menu.expect("created in init_state");
-    let flyout = menu.as_flyout(app);
+    let menu = app
+        .get(owner)
+        .corner_menu
+        .clone()
+        .expect("created in init_state");
+    let flyout = menu.as_flyout(app).clone();
     let corner_settings = core.settings.clone();
     let corner_picker = DropDownButton::text(if corner == ResizeCorner::BottomRight {
         "Bottom-right"
@@ -796,7 +807,9 @@ fn ring_page(
     for (index, direction) in positions.into_iter().enumerate() {
         let index = if index >= 4 { index + 1 } else { index };
         let content = direction_content(direction, zones[direction.index()], colors);
-        let flyout = app.get(owner).ring_menus[direction.index()].as_flyout(app);
+        let flyout = app.get(owner).ring_menus[direction.index()]
+            .as_flyout(app)
+            .clone();
         let button = DropDownButton::new(content)
             .is_enabled(enabled)
             .flyout(flyout)
@@ -903,7 +916,7 @@ mod tests {
     #[test]
     fn direction_cards_share_a_leading_edge() {
         let fixture = Fixture::with_root([400, 360], move |app| {
-            inset_winui::install_icon_font(app);
+            waft_winui::install_icon_font(app);
             run_app(
                 app,
                 WidgetsApp::new(Color::from_argb(255, 0, 122, 255))
@@ -1028,7 +1041,7 @@ mod tests {
         let selected = Rc::new(Cell::new(None));
         let result = selected.clone();
         let mut fixture = Fixture::with_root([440, 480], move |app| {
-            inset_winui::install_icon_font(app);
+            waft_winui::install_icon_font(app);
             let result = result.clone();
             let menu = MenuFlyout::new(
                 app,
@@ -1044,10 +1057,10 @@ mod tests {
                     )),
                 ],
             );
-            let flyout = menu.as_flyout(app);
             let entry = OverlayEntry::new(
                 app,
-                Rc::new(move |_, _| {
+                Rc::new(move |app, _| {
+                    let flyout = menu.as_flyout(app).clone();
                     let colors = Colors {
                         foreground: Color::from_argb(255, 30, 30, 32),
                         secondary: Color::from_argb(255, 100, 110, 120),
@@ -1103,8 +1116,11 @@ mod tests {
                 WidgetsApp::new(Color::from_argb(255, 0, 122, 255))
                     .debug_show_checked_mode_banner(false)
                     .builder(move |_, _, _| {
-                        ThemeScope::new(Theme::Light, Overlay::new().initial_entries([entry]))
-                            .into_widget()
+                        ThemeScope::new(
+                            Theme::Light,
+                            Overlay::new().initial_entries([entry.clone()]),
+                        )
+                        .into_widget()
                     })
                     .into_widget(),
             );
@@ -1142,8 +1158,8 @@ mod tests {
                 None,
             )
         };
-        fixture.send(inset::ui::PointerChange::Down, play);
-        fixture.send(inset::ui::PointerChange::Up, play);
+        fixture.send(waft::ui::PointerChange::Down, play);
+        fixture.send(waft::ui::PointerChange::Up, play);
         fixture.pump();
         fixture.capture("settings_keys_held");
     }

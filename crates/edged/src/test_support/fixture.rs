@@ -1,46 +1,30 @@
 //! Reusable application fixture with simulated time and input.
 
-use super::{gpu, view::CaptureView};
-use inset_embedder::valo::Context;
-use inset_embedder::{
-    Clipboard, Offset, PointerChange, PointerData, PointerDataPacket, PointerDeviceKind,
-    SystemFontSource, TargetPlatform,
+use std::path::Path;
+use std::{rc::Rc, time::Duration};
+
+use waft_embedder::test_support::drawn_pixels;
+use waft_embedder::{
+    Offset, PointerChange, PointerData, PointerDataPacket, PointerDeviceKind, TargetPlatform,
+    slices,
 };
-use inset_foundation::{App, AppCell};
-use inset_gestures::GestureBinding;
-use inset_rendering::RenderParagraph;
-use inset_scheduler::SchedulerBinding;
-use inset_test::TestPlatform;
-use inset_widgets::{AnyElement, WidgetsBinding};
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use waft_foundation::{App, AppCell};
+use waft_gestures::GestureBinding;
+use waft_rendering::RenderParagraph;
+use waft_scheduler::SchedulerBinding;
+use waft_test::{IMPLICIT_VIEW_ID, MockClipboard, TestPlatform, TestView};
+use waft_widgets::{AnyElement, WidgetsBinding};
 
-/// In-memory platform clipboard for headless editing tests.
-#[derive(Default)]
-struct MemoryClipboard(RefCell<Option<String>>);
-
-impl Clipboard for MemoryClipboard {
-    fn set_text(&self, text: &str) {
-        *self.0.borrow_mut() = Some(text.to_owned());
-    }
-
-    fn text(&self) -> Option<String> {
-        self.0.borrow().clone()
-    }
-
-    fn has_strings(&self) -> bool {
-        self.0
-            .borrow()
-            .as_ref()
-            .is_some_and(|text| !text.is_empty())
-    }
-}
 /// Mounts an arbitrary application with simulated time and pointer input.
 pub struct Fixture {
     /// Application arena and scheduler checkpoints.
     pub cell: Rc<AppCell>,
 
-    /// Headless rendered output.
-    pub view: Rc<CaptureView>,
+    /// Headless view, which keeps the last scene drawn into it.
+    pub view: Rc<TestView>,
+
+    /// The view's size in physical pixels.
+    pub size: [u32; 2],
 
     /// Simulated event timestamp.
     pub at: Duration,
@@ -55,29 +39,23 @@ pub struct Fixture {
 impl Fixture {
     /// Mounts whatever `run` starts, for a test of one control.
     pub fn with_root(size: [u32; 2], run: impl FnOnce(&mut App)) -> Self {
-        let (device, queue) = gpu::headless_device().expect("GPU required");
-        let view = Rc::new(CaptureView {
-            size,
-            renderer: RefCell::new(Context::new(device, queue)),
-            pixels: RefCell::new(Vec::new()),
-        });
+        let view = Rc::new(TestView::new(size[0] as f64, size[1] as f64));
         let platform = TestPlatform::new()
             .on(TargetPlatform::MacOS)
             .with_view(view.clone())
-            .with_clipboard(Rc::new(MemoryClipboard::default()))
-            .with_font_source(|| Box::new(SystemFontSource::platform()));
+            .with_clipboard(Rc::new(MockClipboard::new()))
+            .with_system_fonts();
         let cell = AppCell::with_platform(Rc::new(platform));
         {
             let mut app = cell.borrow_mut();
-            inset_painting::PaintingBinding::instance(&mut app).install_fonts(&mut app, |fonts| {
-                fonts.add_source(SystemFontSource::platform());
-            });
+            waft_painting::PaintingBinding::instance(&mut app).install_platform_fonts(&mut app);
             run(&mut app);
         }
         cell.elapse(Duration::ZERO);
         let mut result = Self {
             cell,
             view,
+            size,
             at: Duration::ZERO,
             next_pointer: 0,
             touch_pointer: 0,
@@ -90,9 +68,14 @@ impl Fixture {
     pub fn pump(&mut self) {
         for _ in 0..10 {
             self.at += Duration::from_millis(20);
-            SchedulerBinding::handle_begin_frame(&mut self.cell.borrow_mut(), Some(self.at));
+            let views = [IMPLICIT_VIEW_ID];
+            SchedulerBinding::handle_begin_frame(
+                &mut self.cell.borrow_mut(),
+                &views,
+                Some(self.at),
+            );
             self.cell.checkpoint();
-            SchedulerBinding::handle_draw_frame(&mut self.cell.borrow_mut());
+            SchedulerBinding::handle_draw_frame(&mut self.cell.borrow_mut(), &views);
             self.cell.checkpoint();
         }
     }
@@ -107,7 +90,7 @@ impl Fixture {
         let mut index = 0;
         while index < elements.len() {
             let element = elements[index];
-            let offstage = inset_widgets::downcast_widget::<inset_widgets::Offstage>(
+            let offstage = waft_widgets::downcast_widget::<waft_widgets::Offstage>(
                 element.widget(&app).as_ref(),
             )
             .is_some_and(|widget| widget.offstage);
@@ -172,18 +155,35 @@ impl Fixture {
         self.pump();
     }
 
-    /// Checks the frame and optionally writes it under EDGED_CAPTURE_DIR.
+    /// Draws the last frame over white, checks it, and optionally writes it under
+    /// EDGED_CAPTURE_DIR.
     pub fn capture(&self, name: &str) {
-        let pixels = self.view.pixels.borrow();
-        assert_eq!(
-            pixels.len(),
-            (self.view.size[0] * self.view.size[1] * 4) as usize
-        );
-        assert!(pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        let scene = self.view.last_scene().expect("a frame was drawn");
+        let picture = slices(&scene, |_| None).picture_with_room();
+        let mut pixels = drawn_pixels(picture, self.size);
+        assert_eq!(pixels.len(), (self.size[0] * self.size[1] * 4) as usize);
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            *pixel = over_white(*pixel);
+        }
         if let Ok(dir) = std::env::var("EDGED_CAPTURE_DIR") {
-            let dir = std::path::Path::new(&dir);
+            let dir = Path::new(&dir);
             std::fs::create_dir_all(dir).unwrap();
-            gpu::write_png(&dir.join(format!("{name}.png")), self.view.size, &pixels);
+            write_png(&dir.join(format!("{name}.png")), self.size, &pixels);
         }
     }
+}
+
+/// A straight-alpha pixel composited over opaque white.
+fn over_white([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let over = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255) as u8;
+    [over(r), over(g), over(b), 255]
+}
+
+/// Writes a captured RGBA image.
+fn write_png(path: &Path, size: [u32; 2], rgba: &[u8]) {
+    let file = std::fs::File::create(path).expect("create png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), size[0], size[1]);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(rgba).unwrap();
 }

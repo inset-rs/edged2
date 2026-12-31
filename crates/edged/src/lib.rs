@@ -22,17 +22,15 @@ mod test_support;
 mod windows;
 
 use edged_core::Core;
-use inset::{App, DefaultEmbedder, IntoWidget, Shell, run_widget};
-use inset_winui::install_icon_font;
+use waft::{App, DefaultEmbedder, IntoWidget, Shell, run_widget};
+use waft_winui::install_icon_font;
 
 pub use panel::{PANEL_WIDTH, STRIP_WIDTH};
 
-/// The desktop entry point; `src/main.rs` calls it. No implicit window: every window Edged
-/// has is a panel it opens itself, one per screen.
+/// The desktop entry point; `src/main.rs` calls it. A desktop host gives the app no window:
+/// every window Edged has is one it opens itself, a panel per screen among them.
 pub fn main() {
-    DefaultEmbedder::default()
-        .implicit_view(None)
-        .run(|platform| Shell::new(platform, run));
+    DefaultEmbedder::default().run(|platform| Shell::new(platform, run));
 }
 
 /// Starts the app, then the panels in whatever the host provides.

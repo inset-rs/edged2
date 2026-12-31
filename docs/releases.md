@@ -2,7 +2,7 @@
 
 Version tags such as `v0.1.0` trigger `.github/workflows/release.yml`. The tag must match `workspace.package.version` in Cargo.toml. Update Cargo.lock with the version change and commit both before tagging.
 
-The workflow builds on an Apple Silicon macOS runner, signs and notarizes through Inset CLI, verifies the signature and stapled ticket, and publishes a ZIP plus SHA-256 checksums to GitHub Releases. Tags containing a prerelease suffix produce a prerelease. It does not publish Rust crates.
+The workflow builds on an Apple Silicon macOS runner, imports the signing certificate into a temporary keychain (Waft CLI signs only with an identity already in a keychain), signs and notarizes through Waft CLI, verifies the signature and stapled ticket, and publishes a ZIP plus SHA-256 checksums to GitHub Releases. Tags containing a prerelease suffix produce a prerelease. It does not publish Rust crates.
 
 ## Repository secrets
 

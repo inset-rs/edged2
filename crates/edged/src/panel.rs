@@ -24,13 +24,13 @@ use std::time::Duration;
 
 use edged_core::{Core, PanelReveal};
 use edged_macos::{Screen, Side};
-use inset::{
+use waft::{
     AlignmentGeometry, App, BuildContext, Column, CrossAxisAlignment, Handle, InheritedWidget,
     IntoWidget, LayoutBuilder, LimitedBox, Listener, MainAxisSize, MediaQuery, MouseRegion,
     OverflowBox, Rect, SingleChildScrollView, Size, SizedBox, State, StateData, StatefulWidget,
     Timer, WidgetRef, WindowBackground, WindowConfig, WindowLevel, WindowRef, WindowScope,
 };
-use inset_winui::{SizeChangedCallback, SizeObserver};
+use waft_winui::{SizeChangedCallback, SizeObserver};
 
 use crate::menus;
 use crate::permission::PermissionView;
@@ -105,11 +105,12 @@ pub fn window_config(screen: &Screen, side: Side) -> WindowConfig {
         decorations: false,
         resizable: false,
         level: WindowLevel::AlwaysOnTop,
-        activating: false,
         all_desktops: true,
         background: WindowBackground::Transparent,
         shadow: true,
-        visible: true,
+        // Shown without activating once `dress_panel` has put glass behind it.
+        visible: false,
+        ..WindowConfig::default()
     }
 }
 
@@ -263,7 +264,7 @@ impl StatefulWidget for EdgePanel {
 
 impl State for EdgePanelState {
     type Widget = EdgePanel;
-    inset::state_accessors!();
+    waft::state_accessors!();
 
     /// The window is reachable from here on; a panel born under a full-screen
     /// window tucks at once.
@@ -641,9 +642,9 @@ fn content(
     design: Design,
     icon_side: Side,
 ) -> WidgetRef {
-    let menu = {
+    let menu: sections::MenuAction = {
         let core = core.clone();
-        Listener::new(move |app: &mut App| menus::edged_menu(app, &core))
+        Rc::new(move |app: &mut App, anchor| menus::edged_menu(app, anchor, &core))
     };
     let desktop = &core.desktop;
     let rows = rows::Rows {

@@ -6,15 +6,24 @@
 
 use edged_core::{Core, Desktop, Permission};
 use edged_macos::{Application, Window};
-use inset::{App, Entity, PopupMenuEntry};
+use waft::ui::{CheckState, MenuItemCheck, ViewId};
+use waft::{App, Entity, MenuEntry, MenuItem, Offset};
 
 type Action = Box<dyn FnOnce(&mut App)>;
 
-/// A menu under construction: entries and what choosing each one does.
+/// Where a menu opens: a point in a view, in logical pixels from its top-left corner.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuAnchor {
+    pub view: ViewId,
+    pub at: Offset,
+}
+
+/// A menu under construction: entries and what choosing each one does. An
+/// item's id is its action's index.
 #[derive(Default)]
 pub struct Menu {
-    entries: Vec<PopupMenuEntry>,
-    actions: Vec<Option<Action>>,
+    entries: Vec<MenuEntry>,
+    actions: Vec<Action>,
 }
 
 impl Menu {
@@ -23,8 +32,7 @@ impl Menu {
     }
 
     pub fn item(&mut self, title: impl Into<String>, action: impl FnOnce(&mut App) + 'static) {
-        self.entries.push(PopupMenuEntry::item(title));
-        self.actions.push(Some(Box::new(action)));
+        self.push(MenuItem::new(title), action);
     }
 
     pub fn checked(
@@ -33,28 +41,46 @@ impl Menu {
         checked: bool,
         action: impl FnOnce(&mut App) + 'static,
     ) {
-        self.entries
-            .push(PopupMenuEntry::item(title).checked(checked));
-        self.actions.push(Some(Box::new(action)));
+        let check = if checked {
+            CheckState::On
+        } else {
+            CheckState::Off
+        };
+        self.push(
+            MenuItem::new(title).check(MenuItemCheck::Checkbox(check)),
+            action,
+        );
     }
 
     pub fn separator(&mut self) {
-        self.entries.push(PopupMenuEntry::Separator);
-        self.actions.push(None);
+        self.entries.push(MenuEntry::Separator);
     }
 
-    /// Shows the menu at the pointer and runs the chosen action.
-    pub fn show(self, app: &mut App) {
-        let chosen = app
+    fn push(&mut self, item: MenuItem, action: impl FnOnce(&mut App) + 'static) {
+        let id = self.actions.len() as u32;
+        self.entries.push(MenuEntry::Item { id, item });
+        self.actions.push(Box::new(action));
+    }
+
+    /// Shows the menu at `anchor` and, once it closes, runs the chosen action.
+    pub fn show(self, app: &mut App, anchor: MenuAnchor) {
+        let Some(chosen) = app
             .platform()
             .popup_menus()
-            .and_then(|menus| menus.show(&self.entries));
-        let Some(chosen) = chosen else {
+            .map(|menus| menus.show(anchor.view, anchor.at, &self.entries))
+        else {
             return;
         };
-        if let Some(Some(action)) = self.actions.into_iter().nth(chosen) {
-            action(app);
-        }
+        let mut actions = self.actions;
+        drop(app.spawn(async move |cx| {
+            let Some(id) = chosen.await else {
+                return;
+            };
+            if (id as usize) < actions.len() {
+                let action = actions.swap_remove(id as usize);
+                cx.update(action);
+            }
+        }));
     }
 }
 
@@ -62,6 +88,7 @@ impl Menu {
 /// window's screen; leaving full screen when that applies.
 pub fn window_menu(
     app: &mut App,
+    anchor: MenuAnchor,
     desktop: &Entity<Desktop>,
     window: &Window,
     application: &Application,
@@ -115,18 +142,23 @@ pub fn window_menu(
             desktop.update(app, |desktop, cx| desktop.move_to_space(cx, window, space))
         });
     }
-    menu.show(app);
+    menu.show(app, anchor);
 }
 
 /// An application with no windows can only be quit from here.
-pub fn application_menu(app: &mut App, desktop: &Entity<Desktop>, application: &Application) {
+pub fn application_menu(
+    app: &mut App,
+    anchor: MenuAnchor,
+    desktop: &Entity<Desktop>,
+    application: &Application,
+) {
     let mut menu = Menu::new();
     quit_item(&mut menu, desktop, application);
-    menu.show(app);
+    menu.show(app, anchor);
 }
 
 /// Edged's own: launch at login, a fresh look at the desktop, and quit.
-pub fn edged_menu(app: &mut App, core: &Core) {
+pub fn edged_menu(app: &mut App, anchor: MenuAnchor, core: &Core) {
     let launches = core.settings.read(app).launches_at_login;
     let mut menu = Menu::new();
     menu.checked("Launch at Login", launches, {
@@ -168,7 +200,7 @@ pub fn edged_menu(app: &mut App, core: &Core) {
     });
     menu.separator();
     menu.item("Quit Edged", |_app| std::process::exit(0));
-    menu.show(app);
+    menu.show(app, anchor);
 }
 
 fn quit_item(menu: &mut Menu, desktop: &Entity<Desktop>, application: &Application) {

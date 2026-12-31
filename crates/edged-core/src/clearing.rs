@@ -1,12 +1,14 @@
 //! Keeps the strip at the screen's edge reachable: a window that covers it is
 //! narrowed until it does not.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use edged_macos::{Frame, Screen, Side};
+use edged_macos::{Frame, Screen, Side, WindowId};
 use waft_foundation::{App, Context, Entity, Listener, Timer};
 
 use crate::desktop::Desktop;
+use crate::grab::Grab;
 use crate::settings::Settings;
 
 /// How wide the collapsed panel is, and so the strip it must be able to sit in.
@@ -20,6 +22,10 @@ const EVERY: Duration = Duration::from_secs(3);
 pub struct Clearing {
     desktop: Entity<Desktop>,
     settings: Entity<Settings>,
+    grab: Entity<Grab>,
+    /// Windows that refused to shrink past their current frame; skipped until
+    /// their frame changes so we do not fight fixed-size windows every 3 seconds.
+    unshrinkable: HashMap<WindowId, Frame>,
     timer: Option<Timer>,
 }
 
@@ -28,10 +34,13 @@ impl Clearing {
         cx: &mut Context<Clearing>,
         desktop: Entity<Desktop>,
         settings: Entity<Settings>,
+        grab: Entity<Grab>,
     ) -> Clearing {
         let mut clearing = Clearing {
             desktop,
             settings,
+            grab,
+            unshrinkable: HashMap::new(),
             timer: None,
         };
         clearing.schedule(cx);
@@ -46,27 +55,40 @@ impl Clearing {
             Listener::new(move |app: &mut App| {
                 if let Some(clearing) = this.upgrade() {
                     clearing.update(app, |clearing, cx| {
-                        let side = clearing.settings.read(cx).panel_side;
-                        keep_clear(clearing.desktop.read(cx), side);
+                        clearing.tick(cx);
                         clearing.schedule(cx);
                     });
                 }
             }),
         ));
     }
+
+    fn tick(&mut self, cx: &Context<Clearing>) {
+        if self.grab.read(cx).is_holding() || edged_macos::any_mouse_button_down() {
+            return;
+        }
+        let side = self.settings.read(cx).panel_side;
+        let desktop = self.desktop.read(cx);
+        if desktop.sleeping {
+            return;
+        }
+        keep_clear(desktop, side, &mut self.unshrinkable);
+    }
 }
 
-/// The strip at one edge of a screen the panel occupies when collapsed.
+/// The strip at one edge of a screen the panel occupies when collapsed, measured
+/// against `visible_frame` so it matches the panel when the Dock shares that side.
 fn strip_of(screen: &Screen, side: Side) -> Frame {
+    let usable = &screen.visible_frame;
     let x = match side {
-        Side::Right => screen.frame.right() - STRIP_WIDTH,
-        Side::Left => screen.frame.x,
+        Side::Right => usable.right() - STRIP_WIDTH,
+        Side::Left => usable.x,
     };
     Frame {
         x,
-        y: screen.frame.y,
+        y: usable.y,
         width: STRIP_WIDTH,
-        height: screen.frame.height,
+        height: usable.height,
     }
 }
 
@@ -89,17 +111,22 @@ fn cleared(window: &Frame, strip: &Frame, side: Side) -> Option<Frame> {
 }
 
 /// Narrows every window on a screen's current Space that covers its strip.
-fn keep_clear(desktop: &Desktop, side: Side) {
+fn keep_clear(desktop: &Desktop, side: Side, unshrinkable: &mut HashMap<WindowId, Frame>) {
+    let mut seen = HashSet::new();
     for screen in &desktop.screens {
         let Some(space) = desktop.showing_on(screen) else {
             continue;
         };
         let strip = strip_of(screen, side);
-        for (_, window) in desktop.windows_on(space.id) {
+        for (_, window) in desktop.windows_on_screen(space, screen) {
+            seen.insert(window.id);
             if window.is_minimized || window.is_fullscreen {
                 continue;
             }
             if desktop.screen_of(window).map(|s| s.display_id) != Some(screen.display_id) {
+                continue;
+            }
+            if unshrinkable.get(&window.id) == Some(&window.frame) {
                 continue;
             }
             if let Some(frame) = cleared(&window.frame, &strip, side) {
@@ -107,9 +134,20 @@ fn keep_clear(desktop: &Desktop, side: Side) {
                     window.set_position(frame.x, frame.y);
                 }
                 window.set_size(frame.width, frame.height);
+                if window
+                    .size()
+                    .is_some_and(|(actual_w, _)| actual_w >= window.frame.width - 1.0)
+                {
+                    unshrinkable.insert(window.id, window.frame);
+                } else {
+                    unshrinkable.remove(&window.id);
+                }
+            } else {
+                unshrinkable.remove(&window.id);
             }
         }
     }
+    unshrinkable.retain(|id, _| seen.contains(id));
 }
 
 #[cfg(test)]

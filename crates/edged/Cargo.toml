@@ -32,7 +32,9 @@ icon = "assets/icon.png"
 
 [package.metadata.waft.macos]
 # No Dock tile and no menu bar: the panel is the whole interface.
-background_app = true
+info_plist = "macos/Info.plist"
+# ScreenCaptureKit single-window screenshot APIs require macOS 14.
+minimum_version = "14.0"
 
 [lints]
 workspace = true

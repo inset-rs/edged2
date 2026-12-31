@@ -169,6 +169,7 @@ impl State for DesktopPreviewState {
             Listener::new(move |app| self.set_state(app, |_| {})),
         );
         app.get_mut(self).controller = Some(controller);
+        self.replay(app);
     }
 
     fn did_update_widget(self: Handle<Self>, app: &mut App, old: &DesktopPreview) {

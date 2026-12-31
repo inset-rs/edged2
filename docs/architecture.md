@@ -20,18 +20,18 @@ Entities call `notify` for changed state and emit typed events for transitions. 
 
 | Entity | Owns |
 | --- | --- |
-| `Desktop` | The application/window model, platform watcher, reconciliation, and incremental reads |
-| `Permissions` | Permission state and polling while access is requested |
-| `Appearance` | System colors and accessibility appearance settings |
+| `Desktop` | The application/window model, `NSWorkspace`/`AXObserver` watcher, serial `BackgroundWorker` off-thread IPC, wake/sleep lifecycle, confirmed Space switching, and safety-net reconciliation |
+| `Permissions` | Permission state, wake/reconcile refresh, and polling while access is requested or revoked |
+| `Appearance` | System colors and live accessibility appearance settings (including Reduce Motion) |
 | `Settings` | Persisted options and requests to open the settings window |
-| `Clearing` | Keeping windows clear of visible panel strips |
-| `Previews` | Hover selection, capture scheduling, and retained window pictures |
-| `Grab` | Shortcut-driven movement, resizing, and ring selection |
+| `Clearing` | Keeping windows clear of visible panel strips while coordinating with `Grab`, mouse buttons, and sleep |
+| `Previews` | Hover selection, capture scheduling, byte-bounded/idle-evicted IOSurface cache, and closed-window pruning |
+| `Grab` | Shortcut-driven movement, resizing, and ring selection with live z-order window resolution |
 | `Updates` | Daily release checks, version comparison, and update availability |
 
 ## Interface and native windows
 
-`windows.rs` manages panel, settings, preview, ring, and destination windows. It requests each through `Platform::request_view` and observes the views arriving on `WidgetsBinding`; once a view arrives with its native window, `windows.rs` gives it the panel's glass, click-through, or a higher window level through `edged-macos`, then mounts it as a Waft `View`. Panel widgets read the desktop model and invoke its operations. Menus use Waft's native platform menu service where they must extend outside the panel.
+`windows.rs` manages panel, settings, preview, ring, and destination windows. It requests each through `Platform::request_view` and observes the views arriving on `WidgetsBinding`; once a view arrives with its native window, `windows.rs` gives it the panel's glass, click-through, or a higher window level through `edged-macos`, then mounts it as a Waft `View`. Each `EdgePanel` derives its window frame from a single pure geometric invariant (`desired_frame`) keyed by screen geometry and wake/reconfiguration revision. Panel widgets read the desktop model and invoke its operations through `edged-core` entities. Menus use Waft's native platform menu service where they must extend outside the panel, holding a menu-open guard so the panel stays expanded until the menu closes.
 
 The preview renderer imports ScreenCaptureKit's pixel buffer through the winit host's Valo context. This is an explicit host dependency: the imported texture must use the same graphics device as the window that displays it.
 

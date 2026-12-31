@@ -18,6 +18,7 @@ use futures_channel::oneshot;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::kCGColorSpaceSRGB;
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelFormatType_32BGRA,
@@ -138,6 +139,10 @@ pub fn capture_window(
             configuration.setIgnoreShadowsSingleWindow(true);
             configuration.setIgnoreGlobalClipSingleWindow(true);
             configuration.setCaptureResolution(SCCaptureResolutionType::Best);
+            // SAFETY: `kCGColorSpaceSRGB` is a static system constant with `'static`
+            // lifetime, satisfying `SCStreamConfiguration::setColorSpaceName`'s
+            // non-retaining (`assign`) contract.
+            configuration.setColorSpaceName(kCGColorSpaceSRGB);
         }
         let block =
             block2::RcBlock::new(move |sample: *mut CMSampleBuffer, _error: *mut NSError| {

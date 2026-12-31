@@ -2,19 +2,29 @@
 
 use std::collections::HashMap;
 
-use objc2_app_kit::NSWorkspace;
-
+use crate::application::dock_pid;
 use crate::ax::{self, Element};
+
+/// Attributes read in a single batched AX round trip per Dock tile.
+const TILE_ATTRIBUTES: [&str; 4] = [
+    ax::SUBROLE,
+    ax::IS_APPLICATION_RUNNING,
+    ax::URL,
+    ax::STATUS_LABEL,
+];
 
 /// The badge on each running application's Dock tile, keyed by bundle path.
 ///
 /// Read from the Dock's own accessibility tree, which is the only place the
 /// text is published. Empty until accessibility access is granted.
 pub fn badges() -> HashMap<String, String> {
-    let Some(dock) = dock_pid() else {
-        return HashMap::new();
-    };
-    let dock = Element::application(dock);
+    dock_pid().map(badges_for_pid).unwrap_or_default()
+}
+
+/// Reads Dock tile badges for a known Dock PID using one batched AX request per
+/// tile. Safe to call off the main thread.
+pub fn badges_for_pid(pid: i32) -> HashMap<String, String> {
+    let dock = Element::application(pid);
     let Some(list) = dock
         .elements(ax::CHILDREN)
         .into_iter()
@@ -24,23 +34,20 @@ pub fn badges() -> HashMap<String, String> {
     };
     list.elements(ax::CHILDREN)
         .into_iter()
-        .filter(|tile| tile.string(ax::SUBROLE).as_deref() == Some(ax::APPLICATION_DOCK_ITEM))
-        .filter(|tile| tile.boolean(ax::IS_APPLICATION_RUNNING).unwrap_or(false))
         .filter_map(|tile| {
-            let path = tile.path(ax::URL)?;
-            let label = tile.string(ax::STATUS_LABEL)?;
+            let [subrole, running, url, label]: [Option<_>; 4] =
+                tile.values(&TILE_ATTRIBUTES).try_into().ok()?;
+            if subrole.as_deref().and_then(ax::string_of).as_deref()
+                != Some(ax::APPLICATION_DOCK_ITEM)
+            {
+                return None;
+            }
+            if !running.as_deref().and_then(ax::bool_of).unwrap_or(false) {
+                return None;
+            }
+            let path = url.as_deref().and_then(ax::url_path_of)?;
+            let label = label.as_deref().and_then(ax::string_of)?;
             Some((path.trim_end_matches('/').to_owned(), label))
         })
         .collect()
-}
-
-fn dock_pid() -> Option<i32> {
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .find(|app| {
-            app.bundleIdentifier()
-                .is_some_and(|id| id.to_string() == "com.apple.dock")
-        })
-        .map(|app| app.processIdentifier())
 }

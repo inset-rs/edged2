@@ -98,6 +98,8 @@ impl Permissions {
             cx.notify();
             if granted {
                 cx.emit(Granted(permission));
+            } else if self.poll.is_none() {
+                self.schedule_poll(cx);
             }
         }
     }

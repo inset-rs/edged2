@@ -2,10 +2,8 @@
 //! pointer through, to come and go without taking the keyboard, and to sit
 //! above one another in a set order.
 
-use std::time::Duration;
-
 use objc2::rc::Retained;
-use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext, NSView, NSWindow};
+use objc2_app_kit::{NSView, NSWindow};
 use raw_window_handle::RawWindowHandle;
 
 fn window_of(handle: RawWindowHandle) -> Option<Retained<NSWindow>> {
@@ -38,21 +36,6 @@ pub fn order_front(handle: RawWindowHandle) -> bool {
     true
 }
 
-/// Puts the window on screen as `order_front` does, fading it in over
-/// `duration` from nothing, so it arrives rather than appears.
-pub fn fade_in(handle: RawWindowHandle, duration: Duration) -> bool {
-    let Some(window) = window_of(handle) else {
-        return false;
-    };
-    window.setAlphaValue(0.0);
-    window.orderFrontRegardless();
-    NSAnimationContext::beginGrouping();
-    NSAnimationContext::currentContext().setDuration(duration.as_secs_f64());
-    window.animator().setAlphaValue(1.0);
-    NSAnimationContext::endGrouping();
-    true
-}
-
 /// How much of the window shows, from nothing at 0 to all of it at 1. A window at
 /// nothing keeps its place on screen and in the order, so it can be reached and
 /// brought back without the host's `show`, which would activate the application.
@@ -61,15 +44,6 @@ pub fn set_alpha(handle: RawWindowHandle, alpha: f64) -> bool {
         return false;
     };
     window.setAlphaValue(alpha);
-    true
-}
-
-/// Takes the window off screen.
-pub fn order_out(handle: RawWindowHandle) -> bool {
-    let Some(window) = window_of(handle) else {
-        return false;
-    };
-    window.orderOut(None);
     true
 }
 

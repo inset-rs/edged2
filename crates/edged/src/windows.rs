@@ -15,11 +15,11 @@ use std::time::Duration;
 use edged_core::{Core, SettingsRequested};
 use edged_macos::{Screen, Side};
 use waft::{
-    App, Brightness, BuildContext, FrameCallback, Handle, IntoWidget, MediaQuery, PageRouteBuilder,
-    Rect, RequestId, RouteSettingsRef, SchedulerBinding, State, StateData, StatefulWidget,
-    StatelessWidget, Subscription, ValueKey, View, ViewCollection, ViewError, ViewId, ViewRef,
-    WidgetRef, WidgetsApp, WidgetsBinding, WidgetsBindingObserverObject, WidgetsBindingObserverRef,
-    WindowBackground, WindowConfig, WindowLevel, WindowRef,
+    App, Brightness, BuildContext, Handle, IntoWidget, MediaQuery, Offset, PageRouteBuilder, Rect,
+    RequestId, RouteSettingsRef, State, StateData, StatefulWidget, StatelessWidget, Subscription,
+    ValueKey, View, ViewCollection, ViewError, ViewId, ViewRef, WidgetRef, WidgetsApp,
+    WidgetsBinding, WidgetsBindingObserverObject, WidgetsBindingObserverRef, WindowBackground,
+    WindowConfig, WindowLevel, WindowRef,
 };
 use waft_embedder_winit::WinitPlatform;
 use waft_winui::{AccentPalette, Theme, ThemeScope};
@@ -481,7 +481,7 @@ fn follow_hold(this: Handle<PanelWindowsState>, app: &mut App) {
         let grab = self_core(this, app).grab.clone();
         let grab = grab.read(app);
         match grab.hold.as_ref() {
-            Some(hold) if hold.mode == edged_core::Mode::Arrange => (
+            Some(hold) if hold.mode == edged_core::Mode::Arrange && hold.ring_visible => (
                 Some(hold.origin),
                 hold.target()
                     .map(|frame| Rect::from_ltwh(frame.x, frame.y, frame.width, frame.height)),
@@ -497,9 +497,6 @@ fn follow_ring(this: Handle<PanelWindowsState>, app: &mut App, origin: Option<(f
     let Some(window) = app.get(this).ring.as_ref().map(|w| Rc::clone(&w.window)) else {
         return;
     };
-    let Some(handle) = window.native_handle() else {
-        return;
-    };
     let ringing = app.get(this).ringing;
     match origin {
         Some((x, y)) => {
@@ -511,12 +508,16 @@ fn follow_ring(this: Handle<PanelWindowsState>, app: &mut App, origin: Option<(f
                 );
             }
             // Front again each time, so the ring stays above the target as it comes and goes.
-            edged_macos::order_front(handle);
+            if let Some(handle) = window.native_handle() {
+                edged_macos::order_front(handle);
+            } else {
+                window.show();
+            }
             app.get_mut(this).ringing = true;
         }
         None => {
             if ringing {
-                edged_macos::order_out(handle);
+                window.hide();
                 app.get_mut(this).ringing = false;
             }
         }
@@ -527,25 +528,28 @@ fn follow_target(this: Handle<PanelWindowsState>, app: &mut App, target: Option<
     let Some(window) = app.get(this).target.as_ref().map(|w| Rc::clone(&w.window)) else {
         return;
     };
-    let Some(handle) = window.native_handle() else {
-        return;
-    };
     let targeting = app.get(this).targeting;
+    let reduces_motion = self_core(this, app).appearance.read(app).reduces_motion;
     match target {
         Some(frame) => {
             if targeting == Some(frame) {
                 return;
             }
             // Already on screen: glide to the next zone; else appear there.
-            window.set_frame(frame, targeting.map(|_| TARGET_MOVE));
+            let animate = targeting.filter(|_| !reduces_motion).map(|_| TARGET_MOVE);
+            window.set_frame(frame, animate);
             if targeting.is_none() {
-                edged_macos::order_front(handle);
+                if let Some(handle) = window.native_handle() {
+                    edged_macos::order_front(handle);
+                } else {
+                    window.show();
+                }
             }
             app.get_mut(this).targeting = Some(frame);
         }
         None => {
             if targeting.is_some() {
-                edged_macos::order_out(handle);
+                window.hide();
                 app.get_mut(this).targeting = None;
             }
         }
@@ -636,9 +640,6 @@ fn follow_preview(this: Handle<PanelWindowsState>, app: &mut App) {
     let Some(window) = app.get(this).preview.as_ref().map(|w| Rc::clone(&w.window)) else {
         return;
     };
-    let Some(handle) = window.native_handle() else {
-        return;
-    };
     let (showing, pictured) = {
         let previews = self_core(this, app).previews.clone();
         let previews = previews.read(app);
@@ -651,7 +652,7 @@ fn follow_preview(this: Handle<PanelWindowsState>, app: &mut App) {
     let previewing = app.get(this).previewing;
     let Some(rest) = showing else {
         if previewing.is_some() {
-            edged_macos::order_out(handle);
+            window.hide();
             app.get_mut(this).previewing = None;
         }
         return;
@@ -666,25 +667,33 @@ fn follow_preview(this: Handle<PanelWindowsState>, app: &mut App) {
         // stays as it is, so the change happens once, and whole.
         return;
     }
+    let reduces_motion = self_core(this, app).appearance.read(app).reduces_motion;
     if previewing.is_some() {
         // Already on screen: glide to the next window as its picture takes over.
-        window.set_frame(frame, Some(PREVIEW_MOVE));
+        window.set_frame(frame, (!reduces_motion).then_some(PREVIEW_MOVE));
         app.get_mut(this).previewing = Some(frame);
         return;
     }
+    // Place and show at once: Waft 0.18.3 does not schedule frames for hidden windows
+    // whose size did not change, so waiting on a post-frame callback would stall on
+    // subsequent hovers of same-sized windows.
     window.set_frame(frame, None);
     app.get_mut(this).previewing = Some(frame);
-    // The frame the picture is drawn in is the preview's next one; the window comes
-    // forward after it.
-    SchedulerBinding::add_post_frame_callback(
-        app,
-        FrameCallback::new(move |app, _elapsed| {
-            if app.get(this).previewing == Some(frame) {
-                edged_macos::fade_in(handle, PREVIEW_FADE);
-            }
-        }),
-        Some(window.view().id()),
-    );
+    if reduces_motion {
+        if let Some(handle) = window.native_handle() {
+            edged_macos::order_front(handle);
+        } else {
+            window.show();
+        }
+    } else if let Some(macos) = app
+        .platform()
+        .downcast_ref::<WinitPlatform>()
+        .and_then(WinitPlatform::macos)
+    {
+        macos.show_window_sliding_in(&window, Offset::ZERO, PREVIEW_FADE);
+    } else {
+        window.show();
+    }
 }
 
 fn self_core(this: Handle<PanelWindowsState>, app: &App) -> Core {
@@ -792,11 +801,16 @@ impl StatelessWidget for PanelHost {
             Brightness::Dark => Theme::Dark,
             Brightness::Light => Theme::Light,
         };
-        let tucked = {
+        let (screen, screen_revision, tucked) = {
             let desktop = self.core.desktop.read(app);
-            desktop
-                .screen(self.display_id)
-                .is_some_and(|screen| desktop.is_full_screen(screen))
+            let screen = desktop.screen(self.display_id).cloned();
+            let tucked = screen
+                .as_ref()
+                .is_some_and(|screen| desktop.is_full_screen(screen));
+            (screen, desktop.screen_revision, tucked)
+        };
+        let Some(screen) = screen else {
+            return waft::SizedBox::new().into_widget();
         };
         let layout = {
             let settings = self.core.settings.read(app);
@@ -810,6 +824,8 @@ impl StatelessWidget for PanelHost {
             EdgePanel {
                 core: self.core.clone(),
                 display_id: self.display_id,
+                screen,
+                screen_revision,
                 tucked,
                 layout,
             },

@@ -21,3 +21,7 @@ jobs:
         run: cargo test -p edged --no-run --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install Waft CLI
+        run: cargo install waft-cli --version 0.18.3 --locked
+      - name: Package debug bundle
+        run: cargo waft build macos --debug -p edged

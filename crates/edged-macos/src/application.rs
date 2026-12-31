@@ -76,6 +76,24 @@ impl Application {
         self.handle.isTerminated()
     }
 
+    /// Whether the process still has a Dock presence (`Regular` activation policy).
+    /// Some apps switch back to `Accessory` after closing their last window.
+    pub fn is_regular(&self) -> bool {
+        self.handle.activationPolicy() == NSApplicationActivationPolicy::Regular
+    }
+
+    /// Refreshes `is_hidden` from the live `NSRunningApplication` handle without
+    /// enumerating all running applications. Returns `true` if the value changed.
+    pub fn refresh_hidden(&mut self) -> bool {
+        let hidden = self.handle.isHidden();
+        if self.is_hidden != hidden {
+            self.is_hidden = hidden;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The application's icon as PNG bytes, `pixels` square.
     ///
     /// An `NSImage` carries every size the icon was made in, up to a thousand
@@ -145,16 +163,52 @@ fn rgba_bitmap(pixels: usize) -> Option<Retained<NSBitmapImageRep>> {
     }
 }
 
+/// Returns the `Application` for a single regular process (excluding Edged itself),
+/// without enumerating every running application on the system.
+pub fn application_for_pid(pid: i32) -> Option<Application> {
+    if pid == std::process::id() as i32 {
+        return None;
+    }
+    let handle = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    if handle.activationPolicy() != NSApplicationActivationPolicy::Regular {
+        return None;
+    }
+    Some(Application::from_handle(handle))
+}
+
+/// The PID of the current frontmost application, without enumerating all apps.
+pub fn frontmost_pid() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+}
+
+/// The PID of `com.apple.dock`, looked up on the main thread for off-thread badge reads.
+pub fn dock_pid() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .find(|app| {
+            app.bundleIdentifier()
+                .is_some_and(|id| id.to_string() == "com.apple.dock")
+        })
+        .map(|app| app.processIdentifier())
+}
+
 /// Every application with a Dock presence, in no particular order.
 ///
 /// Background and accessory processes are left out: they have no windows to
 /// switch to and the Dock does not list them either.
 pub fn running_applications() -> Vec<Application> {
+    let own = std::process::id() as i32;
     let workspace = NSWorkspace::sharedWorkspace();
     workspace
         .runningApplications()
         .iter()
-        .filter(|handle| handle.activationPolicy() == NSApplicationActivationPolicy::Regular)
+        .filter(|handle| {
+            handle.processIdentifier() != own
+                && handle.activationPolicy() == NSApplicationActivationPolicy::Regular
+        })
         .map(Application::from_handle)
         .collect()
 }

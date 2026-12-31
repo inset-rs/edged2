@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2_app_kit::{NSColor, NSColorSpace, NSWorkspace};
+use objc2_app_kit::{
+    NSColor, NSColorSpace, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+};
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString,
 };
@@ -35,43 +37,57 @@ pub fn reduces_motion() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
-/// Calls back on the main thread whenever the appearance settings change.
-/// Dropping it stops the calls.
+type Subscription = (
+    Retained<NSNotificationCenter>,
+    Retained<ProtocolObject<dyn NSObjectProtocol>>,
+);
+
+/// Calls back on the main thread whenever the appearance or accessibility display
+/// settings (including Reduce Motion) change. Dropping it stops the calls.
 pub struct AppearanceObserver {
-    center: Retained<NSNotificationCenter>,
-    tokens: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    tokens: Vec<Subscription>,
 }
 
 impl AppearanceObserver {
     pub fn new(on_change: impl Fn() + 'static) -> AppearanceObserver {
         let on_change: Rc<dyn Fn()> = Rc::new(on_change);
-        let center = Retained::into_super(NSDistributedNotificationCenter::defaultCenter());
-        let tokens = NOTIFICATIONS
+        let distributed = Retained::into_super(NSDistributedNotificationCenter::defaultCenter());
+        let mut tokens: Vec<_> = NOTIFICATIONS
             .iter()
             .map(|name| {
                 let on_change = Rc::clone(&on_change);
                 let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| on_change());
-                // Posted on the main thread, where this observer lives; no queue
-                // means the block runs where it is posted.
-                unsafe {
-                    center.addObserverForName_object_queue_usingBlock(
+                let token = unsafe {
+                    distributed.addObserverForName_object_queue_usingBlock(
                         Some(&NSString::from_str(name)),
                         None,
                         None,
                         &block,
                     )
-                }
+                };
+                (distributed.clone(), token)
             })
             .collect();
-        AppearanceObserver { center, tokens }
+        let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+        let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| on_change());
+        let token = unsafe {
+            workspace.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        tokens.push((workspace, token));
+        AppearanceObserver { tokens }
     }
 }
 
 impl Drop for AppearanceObserver {
     fn drop(&mut self) {
-        for token in self.tokens.drain(..) {
+        for (center, token) in self.tokens.drain(..) {
             let observer: &AnyObject = (*token).as_ref();
-            unsafe { self.center.removeObserver(observer) };
+            unsafe { center.removeObserver(observer) };
         }
     }
 }

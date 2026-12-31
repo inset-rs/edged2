@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use objc2_application_services::AXUIElement;
+use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CFUUID,
 };
@@ -110,11 +110,24 @@ pub fn connection() -> i32 {
     unsafe { CGSMainConnectionID() }
 }
 
+/// The window id an accessibility element stands for, preserving the `AXError`
+/// so callers can distinguish a timeout (`AXError::CannotComplete`) from an
+/// element that has no backing window.
+pub fn window_id_checked(element: &AXUIElement) -> Result<Option<WindowId>, AXError> {
+    let mut id: WindowId = 0;
+    let status = AXError(unsafe { _AXUIElementGetWindow(element, &mut id) });
+    if status == AXError::Success {
+        Ok((id != 0).then_some(id))
+    } else if status == AXError::CannotComplete {
+        Err(status)
+    } else {
+        Ok(None)
+    }
+}
+
 /// The window id an accessibility element stands for.
 pub fn window_id(element: &AXUIElement) -> Option<WindowId> {
-    let mut id: WindowId = 0;
-    let status = unsafe { _AXUIElementGetWindow(element, &mut id) };
-    (status == 0 && id != 0).then_some(id)
+    window_id_checked(element).ok().flatten()
 }
 
 /// The element behind one remote token: `pid`, then an element id.
@@ -175,14 +188,16 @@ pub fn spaces_for_windows(windows: &[WindowId]) -> Vec<SpaceId> {
 /// The windows ordered in on any of `spaces`, minimized ones included: what a person
 /// could switch to. A window its application keeps ordered out, as a mail client keeps
 /// its closed main window, stays assigned to its last Space but is not here.
-pub fn windows_in_spaces(spaces: &[SpaceId]) -> HashSet<WindowId> {
+/// Returns `None` if the SkyLight query itself fails.
+pub fn windows_in_spaces(spaces: &[SpaceId]) -> Option<HashSet<WindowId>> {
+    if spaces.is_empty() {
+        return Some(HashSet::new());
+    }
     let numbers: Vec<CFRetained<CFNumber>> = spaces
         .iter()
         .map(|id| CFNumber::new_i64(*id as i64))
         .collect();
-    let Some(array) = array_of(&numbers) else {
-        return HashSet::new();
-    };
+    let array = array_of(&numbers)?;
     let (mut set_tags, mut clear_tags) = (0u64, 0u64);
     let windows = unsafe {
         CGSCopyWindowsWithOptionsAndTags(
@@ -194,14 +209,14 @@ pub fn windows_in_spaces(spaces: &[SpaceId]) -> HashSet<WindowId> {
             &mut clear_tags,
         )
     };
-    let Some(windows) = NonNull::new(windows) else {
-        return HashSet::new();
-    };
+    let windows = NonNull::new(windows)?;
     let windows = unsafe { CFRetained::from_raw(windows) };
-    (0..windows.count())
-        .filter_map(|index| number_at(&windows, index))
-        .map(|value| value as WindowId)
-        .collect()
+    Some(
+        (0..windows.count())
+            .filter_map(|index| number_at(&windows, index))
+            .map(|value| value as WindowId)
+            .collect(),
+    )
 }
 
 /// A window's level; `Some(0)` for an ordinary window.
@@ -228,13 +243,16 @@ pub fn symbolic_hotkey(hotkey: i32) -> Option<(u16, u32)> {
     Some((keycode, modifiers))
 }
 
-/// Enables a system shortcut the user had turned off. The window server takes
-/// this in its own time, so it is asked before the shortcut is needed, not as
-/// it is pressed.
-pub fn enable_symbolic_hotkey(hotkey: i32) {
-    if !unsafe { CGSIsSymbolicHotKeyEnabled(hotkey) } {
-        unsafe { CGSSetSymbolicHotKeyEnabled(hotkey, true) };
-    }
+/// Whether a system shortcut is currently enabled in WindowServer.
+pub fn is_symbolic_hotkey_enabled(hotkey: i32) -> bool {
+    unsafe { CGSIsSymbolicHotKeyEnabled(hotkey) }
+}
+
+/// Attempts to set whether a system shortcut is enabled, returning true only if
+/// the window server accepted the change and now reports `enabled`.
+pub fn set_symbolic_hotkey_enabled(hotkey: i32, enabled: bool) -> bool {
+    let status = unsafe { CGSSetSymbolicHotKeyEnabled(hotkey, enabled) };
+    status == 0 && unsafe { CGSIsSymbolicHotKeyEnabled(hotkey) } == enabled
 }
 
 /// Brings one window of a process to the front and makes it key, leaving the
@@ -265,6 +283,14 @@ pub fn as_number(value: &CFType) -> Option<i64> {
     let mut out: i64 = 0;
     let slot = NonNull::from(&mut out).cast::<c_void>();
     unsafe { number.value(CFNumberType::SInt64Type, slot.as_ptr()) }.then_some(out)
+}
+
+/// Reads a floating-point `CFNumber` that arrived as an untyped value.
+pub fn as_f64(value: &CFType) -> Option<f64> {
+    let number = value.downcast_ref::<CFNumber>()?;
+    let mut out: f64 = 0.0;
+    let slot = NonNull::from(&mut out).cast::<c_void>();
+    unsafe { number.value(CFNumberType::Float64Type, slot.as_ptr()) }.then_some(out)
 }
 
 /// Reads one `CFNumber` out of a `CFArray`.

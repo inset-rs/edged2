@@ -52,9 +52,10 @@ impl Core {
         let appearance = app.new_entity(Appearance::start);
         let desktop = app.new_entity(|cx| Desktop::start(cx, &permissions));
         let settings = app.new_entity(|_cx| Settings::read());
-        let clearing = app.new_entity(|cx| Clearing::start(cx, desktop.clone(), settings.clone()));
-        let previews = app.new_entity(|cx| Previews::start(cx, &permissions, &settings));
         let grab = app.new_entity(|cx| Grab::start(cx, desktop.clone(), settings.clone()));
+        let clearing = app
+            .new_entity(|cx| Clearing::start(cx, desktop.clone(), settings.clone(), grab.clone()));
+        let previews = app.new_entity(|cx| Previews::start(cx, &desktop, &permissions, &settings));
         let updates = app.new_entity(Updates::start);
         Core {
             desktop,

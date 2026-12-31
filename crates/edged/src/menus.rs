@@ -4,10 +4,38 @@
 //! whoever asked with the app still in hand. Every choice is a method of an
 //! entity; the menu itself decides nothing.
 
+use std::cell::Cell;
+
 use edged_core::{Core, Desktop, Permission};
 use edged_macos::{Application, Window};
 use waft::ui::{CheckState, MenuItemCheck, ViewId};
 use waft::{App, Entity, MenuEntry, MenuItem, Offset};
+
+thread_local! {
+    /// How many asynchronous native context menus are currently open.
+    /// While one is open, the panel stays expanded instead of sliding in under it.
+    static OPEN_MENUS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether any native popup menu opened from Edged is currently shown.
+pub fn any_open() -> bool {
+    OPEN_MENUS.with(|count| count.get() > 0)
+}
+
+struct OpenMenuGuard;
+
+impl OpenMenuGuard {
+    fn enter() -> Self {
+        OPEN_MENUS.with(|count| count.set(count.get() + 1));
+        Self
+    }
+}
+
+impl Drop for OpenMenuGuard {
+    fn drop(&mut self) {
+        OPEN_MENUS.with(|count| count.set(count.get().saturating_sub(1)));
+    }
+}
 
 type Action = Box<dyn FnOnce(&mut App)>;
 
@@ -72,7 +100,9 @@ impl Menu {
             return;
         };
         let mut actions = self.actions;
+        let guard = OpenMenuGuard::enter();
         drop(app.spawn(async move |cx| {
+            let _guard = guard;
             let Some(id) = chosen.await else {
                 return;
             };
@@ -117,18 +147,7 @@ pub fn window_menu(
     menu.separator();
     quit_item(&mut menu, desktop, application);
 
-    let destinations: Vec<edged_macos::Space> = {
-        let desktop = desktop.read(app);
-        match (window.is_fullscreen, desktop.screen_of(window)) {
-            (false, Some(screen)) => desktop
-                .desktops_of(screen)
-                .into_iter()
-                .filter(|space| !window.spaces.contains(&space.id))
-                .cloned()
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
+    let destinations = desktop.read(app).movable_destinations(window);
     if !destinations.is_empty() {
         menu.separator();
     }

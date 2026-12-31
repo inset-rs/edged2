@@ -37,6 +37,10 @@ pub const CLOSE_BUTTON: &str = "AXCloseButton";
 pub const MINIMIZE_BUTTON: &str = "AXMinimizeButton";
 /// `kAXChildrenAttribute`
 pub const CHILDREN: &str = "AXChildren";
+/// `kAXWindowAttribute`
+pub const WINDOW: &str = "AXWindow";
+/// `kAXParentAttribute`
+pub const PARENT: &str = "AXParent";
 /// `kAXURLAttribute`
 pub const URL: &str = "AXURL";
 /// `kAXIsApplicationRunningAttribute`
@@ -95,6 +99,11 @@ pub(crate) fn size_of(value: &CFType) -> Option<(f64, f64)> {
     Some((size.width, size.height))
 }
 
+pub(crate) fn url_path_of(value: &CFType) -> Option<String> {
+    let url = value.downcast_ref::<CFURL>()?;
+    Some(url.path()?.to_string())
+}
+
 /// An `AXValue` is a boxed C structure; this unwraps one of a known type.
 fn decode_value<T>(value: &CFType, kind: AXValueType, out: &mut T) -> Option<()> {
     let value = value.downcast_ref::<AXValue>()?;
@@ -110,7 +119,20 @@ unsafe extern "C-unwind" {
 #[derive(Clone)]
 pub struct Element(CFRetained<AXUIElement>);
 
+// SAFETY: `AXUIElement` is an immutable CoreFoundation reference whose retain/release
+// and cross-process Accessibility IPC calls are thread-safe. Callers in this crate
+// never construct or send an `Element` targeting the current process (`std::process::id()`),
+// so background AX calls never re-enter our own AppKit main thread.
+unsafe impl Send for Element {}
+
 impl Element {
+    /// The system-wide accessibility element, used for global hit-testing.
+    pub fn system_wide() -> Element {
+        let element = unsafe { AXUIElement::new_system_wide() };
+        unsafe { AXUIElementSetMessagingTimeout(&element, MESSAGING_TIMEOUT) };
+        Element(element)
+    }
+
     /// The element standing for a running process.
     ///
     /// Answers nothing useful until the user grants accessibility access. An
@@ -135,7 +157,14 @@ impl Element {
         &self.0
     }
 
-    fn attribute(&self, name: &str) -> Option<CFRetained<CFType>> {
+    /// The process id owning this accessibility element.
+    pub fn pid(&self) -> Option<i32> {
+        let mut pid: i32 = 0;
+        let status = unsafe { self.0.pid(NonNull::from(&mut pid)) };
+        (status == AXError::Success).then_some(pid)
+    }
+
+    fn attribute_checked(&self, name: &str) -> Result<CFRetained<CFType>, AXError> {
         let name = CFString::from_str(name);
         let mut value: *const CFType = std::ptr::null();
         let status = unsafe {
@@ -145,27 +174,21 @@ impl Element {
                 NonNull::from(&mut value).cast::<*const CFType>(),
             )
         };
-        if status.0 != 0 || value.is_null() {
-            return None;
+        if status != AXError::Success {
+            return Err(status);
         }
-        Some(unsafe { CFRetained::from_raw(NonNull::new(value.cast_mut())?) })
+        NonNull::new(value.cast_mut())
+            .map(|raw| unsafe { CFRetained::from_raw(raw) })
+            .ok_or(AXError::Failure)
+    }
+
+    fn attribute(&self, name: &str) -> Option<CFRetained<CFType>> {
+        self.attribute_checked(name).ok()
     }
 
     pub fn string(&self, name: &str) -> Option<String> {
         let value = self.attribute(name)?;
         Some(value.downcast_ref::<CFString>()?.to_string())
-    }
-
-    pub fn boolean(&self, name: &str) -> Option<bool> {
-        let value = self.attribute(name)?;
-        Some(value.downcast_ref::<CFBoolean>()?.as_bool())
-    }
-
-    /// A file URL attribute as a path.
-    pub fn path(&self, name: &str) -> Option<String> {
-        let value = self.attribute(name)?;
-        let url = value.downcast_ref::<CFURL>()?;
-        Some(url.path()?.to_string())
     }
 
     pub fn point(&self, name: &str) -> Option<(f64, f64)> {
@@ -188,9 +211,19 @@ impl Element {
     /// Several attributes in one round trip, in the order asked; one the
     /// element lacks, or cannot answer, reads as `None`.
     pub fn values(&self, names: &[&str]) -> Vec<Option<CFRetained<CFType>>> {
+        self.values_checked(names)
+            .unwrap_or_else(|_| vec![None; names.len()])
+    }
+
+    /// Like [`values`](Self::values), preserving the `AXError` when the whole
+    /// call fails so callers can distinguish a destroyed element from a timeout.
+    pub fn values_checked(
+        &self,
+        names: &[&str],
+    ) -> Result<Vec<Option<CFRetained<CFType>>>, AXError> {
         let keys: Vec<CFRetained<CFString>> = names.iter().map(|n| CFString::from_str(n)).collect();
         let Some(attributes) = private::array_of(&keys) else {
-            return vec![None; names.len()];
+            return Err(AXError::Failure);
         };
         let mut values: *const CFArray = std::ptr::null();
         let status = unsafe {
@@ -200,11 +233,14 @@ impl Element {
                 NonNull::from(&mut values),
             )
         };
-        let Some(values) = NonNull::new(values.cast_mut()).filter(|_| status.0 == 0) else {
-            return vec![None; names.len()];
+        if status != AXError::Success {
+            return Err(status);
+        }
+        let Some(values) = NonNull::new(values.cast_mut()) else {
+            return Err(AXError::Failure);
         };
         let values = unsafe { CFRetained::from_raw(values) };
-        (0..names.len() as isize)
+        let result = (0..names.len() as isize)
             .map(|index| {
                 let item = unsafe { values.value_at_index(index) };
                 let item = NonNull::new(item.cast_mut())?;
@@ -218,7 +254,40 @@ impl Element {
                 }
                 Some(unsafe { CFRetained::retain(NonNull::from(item)) })
             })
-            .collect()
+            .collect();
+        Ok(result)
+    }
+
+    /// Whether an attribute on this element can be written.
+    pub fn is_settable(&self, name: &str) -> bool {
+        let name = CFString::from_str(name);
+        let mut settable: u8 = 0;
+        let status = unsafe {
+            self.0
+                .is_attribute_settable(&name, NonNull::from(&mut settable))
+        };
+        status == AXError::Success && settable != 0
+    }
+
+    /// The accessibility element of this application (or system-wide) at global
+    /// screen point `(x, y)`, preserving the `AXError` on failure.
+    pub fn element_at_position_checked(&self, x: f64, y: f64) -> Result<Element, AXError> {
+        let mut raw: *const AXUIElement = std::ptr::null();
+        let status = unsafe {
+            self.0
+                .copy_element_at_position(x as f32, y as f32, NonNull::from(&mut raw))
+        };
+        if status != AXError::Success {
+            return Err(status);
+        }
+        NonNull::new(raw.cast_mut())
+            .map(|raw| Element::from_retained(unsafe { CFRetained::from_raw(raw) }))
+            .ok_or(AXError::Failure)
+    }
+
+    /// The accessibility element of this application at global screen point `(x, y)`.
+    pub fn element_at_position(&self, x: f64, y: f64) -> Option<Element> {
+        self.element_at_position_checked(x, y).ok()
     }
 
     pub fn element(&self, name: &str) -> Option<Element> {
@@ -227,14 +296,12 @@ impl Element {
         Some(Element::from_ref(element))
     }
 
-    pub fn elements(&self, name: &str) -> Vec<Element> {
-        let Some(value) = self.attribute(name) else {
-            return Vec::new();
-        };
+    pub fn elements_checked(&self, name: &str) -> Result<Vec<Element>, AXError> {
+        let value = self.attribute_checked(name)?;
         let Some(array) = value.downcast_ref::<CFArray>() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        (0..array.count())
+        Ok((0..array.count())
             .filter_map(|index| {
                 let item = unsafe { array.value_at_index(index) };
                 let item = NonNull::new(item.cast_mut())?;
@@ -242,7 +309,11 @@ impl Element {
                 let element = item.downcast_ref::<AXUIElement>()?;
                 Some(Element::from_ref(element))
             })
-            .collect()
+            .collect())
+    }
+
+    pub fn elements(&self, name: &str) -> Vec<Element> {
+        self.elements_checked(name).unwrap_or_default()
     }
 
     pub fn set_boolean(&self, name: &str, value: bool) {

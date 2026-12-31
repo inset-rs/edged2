@@ -16,7 +16,7 @@ use waft::{
     Color, DecoratedBox, EdgeInsetsGeometry, FadeTransition, FontWeight, Handle, ImageInfo,
     IntoWidget, ListenableObject, Listener, MediaQuery, Padding, RawImage, Ref,
     SingleTickerProviderStateMixin, SingleTickerProviderStateMixinData, SizedBox, Stack, StackFit,
-    State, StateData, StatefulWidget, Text, TextOverflow, Ticker, TickerCallback,
+    State, StateData, StatefulWidget, Subscription, Text, TextOverflow, Ticker, TickerCallback,
     TickerProviderObject, WidgetRef,
 };
 use waft_embedder_winit::WinitPlatform;
@@ -48,6 +48,9 @@ pub struct PreviewContentState {
     image: Option<(WindowId, String, Instant, ImageInfo)>,
     /// Runs from nothing to the picture's opacity each time a new picture is drawn.
     fade: Option<Ref<AnimationController>>,
+    /// Drops the retained GPU texture as soon as `Previews` evicts its cache
+    /// while hidden (even when no frame is scheduled for the hidden window).
+    following_previews: Option<Subscription>,
 }
 
 impl StatefulWidget for PreviewContent {
@@ -59,6 +62,7 @@ impl StatefulWidget for PreviewContent {
             single_ticker_provider: SingleTickerProviderStateMixinData::default(),
             image: None,
             fade: None,
+            following_previews: None,
         }
     }
 }
@@ -106,9 +110,25 @@ impl State for PreviewContentState {
             Listener::new(move |app| self.set_state(app, |_| {})),
         );
         app.get_mut(self).fade = Some(fade);
+        let previews = self.widget(app).core.previews.clone();
+        let observed = previews.clone();
+        let following = app.observe(&observed, move |app| {
+            let should_drop = {
+                let previews = previews.read(app);
+                let kept_id = app.get(self).image.as_ref().map(|(id, _, _, _)| *id);
+                previews.showing.is_none()
+                    && kept_id.is_some_and(|id| previews.picture_of(id).is_none())
+            };
+            if should_drop {
+                self.set_state(app, |state| state.image = None);
+            }
+        });
+        app.get_mut(self).following_previews = Some(following);
     }
 
     fn dispose(self: Handle<Self>, app: &mut App) {
+        app.get_mut(self).following_previews.take();
+        app.get_mut(self).image = None;
         if let Some(fade) = app.get_mut(self).fade.take() {
             fade.dispose(app);
         }

@@ -28,6 +28,14 @@ impl Modifiers {
             control: flags.contains(NSEventModifierFlags::Control),
         }
     }
+
+    /// Number of tracked modifier keys currently held.
+    pub fn count(self) -> u8 {
+        u8::from(self.option)
+            + u8::from(self.shift)
+            + u8::from(self.command)
+            + u8::from(self.control)
+    }
 }
 
 /// What the observer reports, on the main thread.
@@ -38,6 +46,8 @@ pub enum Input {
     Moved { x: f64, y: f64 },
     /// The modifier keys changed.
     Modifiers(Modifiers),
+    /// A non-modifier key or mouse button was pressed, cancelling any active hold.
+    Cancel,
 }
 
 /// Calls back with what the system delivers of one kind of input, in this
@@ -53,14 +63,32 @@ impl InputObserver {
         InputObserver::new(NSEventMask::FlagsChanged, on_input)
     }
 
-    /// Reports each move of the pointer, with a button held or not.
+    /// Reports each move of the pointer, and any non-modifier key or mouse button
+    /// press that should cancel an active hold.
     pub fn pointer(on_input: impl Fn(Input) + 'static) -> InputObserver {
         InputObserver::new(
             NSEventMask::MouseMoved
                 | NSEventMask::LeftMouseDragged
                 | NSEventMask::RightMouseDragged
-                | NSEventMask::OtherMouseDragged,
+                | NSEventMask::OtherMouseDragged
+                | NSEventMask::KeyDown
+                | NSEventMask::LeftMouseDown
+                | NSEventMask::RightMouseDown
+                | NSEventMask::OtherMouseDown,
             on_input,
+        )
+    }
+
+    /// Reports pointer movement only (no key/click events), for event-driven
+    /// tucked panel edge detection without idle timer polling.
+    pub fn pointer_moves(on_move: impl Fn(f64, f64) + 'static) -> InputObserver {
+        InputObserver::new(
+            NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged,
+            move |input| {
+                if let Input::Moved { x, y } = input {
+                    on_move(x, y);
+                }
+            },
         )
     }
 
@@ -118,6 +146,10 @@ fn input_of(event: &NSEvent) -> Option<Input> {
         | NSEventType::OtherMouseDragged => {
             crate::screen::pointer_location().map(|(x, y)| Input::Moved { x, y })
         }
+        NSEventType::KeyDown
+        | NSEventType::LeftMouseDown
+        | NSEventType::RightMouseDown
+        | NSEventType::OtherMouseDown => Some(Input::Cancel),
         _ => None,
     }
 }
@@ -125,4 +157,9 @@ fn input_of(event: &NSEvent) -> Option<Input> {
 /// The modifier keys held now.
 pub fn modifiers_held() -> Modifiers {
     Modifiers::of(NSEvent::modifierFlags_class())
+}
+
+/// Whether any mouse button is currently pressed anywhere on the system.
+pub fn any_mouse_button_down() -> bool {
+    NSEvent::pressedMouseButtons() != 0
 }

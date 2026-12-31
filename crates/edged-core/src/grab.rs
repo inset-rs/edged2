@@ -8,9 +8,14 @@
 //! The hold keeps where the pointer took it and where it is now, so what shows it reads
 //! the same state the gesture does.
 
-use edged_macos::{Frame, Input, InputObserver, Modifiers, Screen, Window, WindowId};
-use waft_foundation::{Context, Entity};
+use std::time::{Duration, Instant};
 
+use edged_macos::{
+    Frame, Input, InputObserver, Modifiers, ReadWindowOutcome, Screen, Side, Window,
+};
+use waft_foundation::{App, Context, Entity, Listener, Subscription, Timer};
+
+use crate::clearing::STRIP_WIDTH;
 use crate::desktop::Desktop;
 use crate::settings::{ResizeCorner, Settings};
 use crate::zone::{Direction, RingZones, Zone};
@@ -19,6 +24,12 @@ use crate::zone::{Direction, RingZones, Zone};
 const DEAD_ZONE: f64 = 4.0;
 /// The smallest a window is resized to.
 const MIN_SIZE: f64 = 100.0;
+/// Delay before showing the Ring overlay so common system shortcuts that share the
+/// arrange chord as a prefix (e.g. ⌃⌘F, ⌃⌘Space, ⌃⌘Q) never flash the Ring.
+const RING_DELAY: Duration = Duration::from_millis(120);
+/// Minimum interval between AX move/resize IPC writes while dragging, coalescing
+/// 120–240 Hz pointer bursts to the latest position.
+const MOVE_INTERVAL: Duration = Duration::from_millis(16);
 
 /// What a hold does to its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +85,9 @@ pub struct Hold {
     pub corner: Corner,
     /// Whether the pointer has travelled past the dead zone.
     pub moving: bool,
+    /// Whether the Ring overlay should be shown (delayed briefly so keyboard
+    /// shortcuts sharing the chord prefix do not flash it).
+    pub ring_visible: bool,
     /// The usable area of the screen the window was on when the hold began: what the
     /// ring's zones are cut from.
     pub usable: Frame,
@@ -188,6 +202,75 @@ fn mode_for(modifiers: Modifiers, settings: &Settings) -> Option<Mode> {
     }
 }
 
+/// Subtracts the collapsed panel strip on `side` from a screen's usable area so
+/// Ring placements never collide with `Clearing`.
+fn ring_usable_area(usable: Frame, side: Side) -> Frame {
+    let width = (usable.width - STRIP_WIDTH).max(MIN_SIZE.min(usable.width));
+    let x = match side {
+        Side::Left => usable.x + (usable.width - width),
+        Side::Right => usable.x,
+    };
+    Frame { x, width, ..usable }
+}
+
+/// Adjusts a resized window's origin after reading back its actual `(actual_width,
+/// actual_height)` so the opposite corner stays fixed at `target`'s opposite edge
+/// even when the application clamps to a larger minimum size or the window started
+/// partially off-screen.
+fn anchor_resized_origin(
+    target: &Frame,
+    corner: Corner,
+    actual_width: f64,
+    actual_height: f64,
+) -> (f64, f64) {
+    let x = if corner.left {
+        target.right() - actual_width
+    } else {
+        target.x
+    };
+    let y = if corner.top {
+        target.bottom() - actual_height
+    } else {
+        target.y
+    };
+    (x, y)
+}
+
+/// Decision when a `Moved` event arrives while holding a window: if live
+/// modifiers no longer match any active chord (for example because the user
+/// released a flicked Ring gesture while a `Moved` was still queued), release
+/// cleanly through `keys_changed` rather than cancelling the gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerStep {
+    Continue,
+    Release,
+}
+
+fn classify_pointer_step(live_modifiers: Modifiers, settings: &Settings) -> PointerStep {
+    if mode_for(live_modifiers, settings).is_none() {
+        PointerStep::Release
+    } else {
+        PointerStep::Continue
+    }
+}
+
+fn needs_final_motion_flush(
+    mode: Mode,
+    moving: bool,
+    last_applied_pointer: Option<(f64, f64)>,
+    current_pointer: (f64, f64),
+) -> bool {
+    moving && mode != Mode::Arrange && last_applied_pointer != Some(current_pointer)
+}
+
+/// Whether transitioning from `previous` modifiers to `current` should switch
+/// an active hold's mode rather than releasing it: only when modifiers are added,
+/// so releasing one key from a superset chord never accidentally switches to a
+/// subset chord's mode.
+fn should_switch_mode(previous: Modifiers, current: Modifiers) -> bool {
+    current.count() > previous.count()
+}
+
 pub struct Grab {
     desktop: Entity<Desktop>,
     settings: Entity<Settings>,
@@ -195,29 +278,57 @@ pub struct Grab {
     pub hold: Option<Hold>,
     /// Where the pointer was last seen while a window is held.
     pointer: (f64, f64),
+    /// Last modifier state seen, for distinguishing key additions from releases.
+    held_modifiers: Modifiers,
+    /// When the last AX move/resize write was sent during the current hold.
+    last_apply: Option<Instant>,
+    /// The pointer coordinate last written to the held window, so releasing
+    /// flushes any unapplied final delta even when no coalescing timer is pending.
+    last_applied_pointer: Option<(f64, f64)>,
+    /// Coalesced flush timer when a pointer burst arrives within `MOVE_INTERVAL`.
+    pending_apply: Option<Timer>,
+    /// Delay timer before revealing the Ring overlay on an arrange hold.
+    ring_timer: Option<Timer>,
     _keys: InputObserver,
-    /// The watch on the pointer, kept only while a window is held: every move of the
-    /// mouse anywhere would otherwise wake the app.
+    /// The watch on the pointer (and cancelling key/mouse presses), kept only while
+    /// a window is held: every move of the mouse anywhere would otherwise wake the app.
     pointer_watch: Option<InputObserver>,
+    _sleep_watch: Subscription,
 }
 
 impl Grab {
-    /// Starts listening to the keys; nothing is held, and no pointer is watched, until ⌥
-    /// goes down.
+    /// Starts listening to the keys; nothing is held, and no pointer is watched, until
+    /// a configured chord goes down.
     pub fn start(
         cx: &mut Context<Grab>,
         desktop: Entity<Desktop>,
         settings: Entity<Settings>,
     ) -> Grab {
         let keys = InputObserver::keys(Grab::relay(cx));
+        let sleep_watch = cx.observe(&desktop, |grab: &mut Grab, desktop, cx| {
+            if desktop.read(cx).sleeping && grab.hold.is_some() {
+                grab.cancel(cx);
+            }
+        });
         Grab {
             desktop,
             settings,
             hold: None,
             pointer: (0.0, 0.0),
+            held_modifiers: Modifiers::default(),
+            last_apply: None,
+            last_applied_pointer: None,
+            pending_apply: None,
+            ring_timer: None,
             _keys: keys,
             pointer_watch: None,
+            _sleep_watch: sleep_watch,
         }
+    }
+
+    /// Whether a move, resize, or arrange hold is currently active.
+    pub fn is_holding(&self) -> bool {
+        self.hold.is_some()
     }
 
     /// A callback that brings an input to this entity on the app's next turn.
@@ -238,10 +349,13 @@ impl Grab {
         match input {
             Input::Moved { x, y } => self.moved(cx, (x, y)),
             Input::Modifiers(modifiers) => self.keys_changed(cx, modifiers),
+            Input::Cancel => self.cancel(cx),
         }
     }
 
     fn keys_changed(&mut self, cx: &mut Context<Grab>, modifiers: Modifiers) {
+        let previous = self.held_modifiers;
+        self.held_modifiers = modifiers;
         let wanted = {
             let settings = self.settings.read(cx);
             mode_for(modifiers, settings)
@@ -249,12 +363,22 @@ impl Grab {
         match (&mut self.hold, wanted) {
             (None, Some(mode)) => self.take_hold(cx, mode),
             (Some(hold), Some(mode)) if hold.mode != mode => {
-                // The keys changed mid-hold: go on from where the window is now.
+                if !should_switch_mode(previous, modifiers) {
+                    self.let_go(cx);
+                    return;
+                }
+                // Additional modifier pressed mid-hold: continue from the current frame.
                 let corner = self.settings.read(cx).resize_corner;
                 hold.frame = hold.frame_now();
                 hold.origin = self.pointer;
                 hold.corner = Corner::for_setting(corner, &hold.frame, self.pointer);
                 hold.mode = mode;
+                hold.ring_visible = false;
+                if mode == Mode::Arrange {
+                    self.schedule_ring_reveal(cx);
+                } else {
+                    self.cancel_ring_timer(cx);
+                }
                 cx.notify();
             }
             (Some(_), None) => self.let_go(cx),
@@ -263,6 +387,9 @@ impl Grab {
     }
 
     fn take_hold(&mut self, cx: &mut Context<Grab>, mode: Mode) {
+        if self.desktop.read(cx).sleeping {
+            return;
+        }
         let Some(pointer) = edged_macos::pointer_location() else {
             return;
         };
@@ -282,6 +409,10 @@ impl Grab {
             )
         };
         self.pointer = pointer;
+        self.last_apply = None;
+        self.last_applied_pointer = None;
+        self.cancel_pending_apply(cx);
+        self.cancel_ring_timer(cx);
         self.hold = Some(Hold {
             window,
             mode,
@@ -290,21 +421,112 @@ impl Grab {
             frame,
             corner,
             moving: false,
+            ring_visible: false,
             usable,
             zones,
         });
         self.pointer_watch = Some(InputObserver::pointer(Grab::relay(cx)));
+        if mode == Mode::Arrange {
+            self.schedule_ring_reveal(cx);
+        }
         cx.notify();
     }
 
-    /// The window under the pointer, as the desktop knows it.
+    /// Resolves the frontmost controllable window under `pointer`: checks cached
+    /// desktop windows first (refreshing live frame), and falls back to on-demand
+    /// Accessibility resolution per z-order candidate so newly opened, accessory,
+    /// slow, or non-standard windows are always found. Stops on `TimedOut` so an
+    /// unresponsive frontmost window is never bypassed to grab a window behind it.
     fn window_under(&self, cx: &Context<Grab>, pointer: (f64, f64)) -> Option<Window> {
-        let id: WindowId = edged_macos::window_at(pointer)?;
-        self.desktop.read(cx).window(id).cloned()
+        let candidates = edged_macos::windows_at(pointer);
+        for (pid, id) in candidates {
+            if let Some(mut window) = self.desktop.read(cx).window(id).cloned() {
+                if !window.refresh_frame() {
+                    return None;
+                }
+                return Some(window);
+            }
+            match edged_macos::resolve_window_at(pid, id, pointer) {
+                ReadWindowOutcome::Found(window) => return Some(window),
+                ReadWindowOutcome::TimedOut => return None,
+                ReadWindowOutcome::NotAWindow => {}
+            }
+        }
+        None
     }
 
     fn moved(&mut self, cx: &mut Context<Grab>, pointer: (f64, f64)) {
+        self.moved_with_modifiers(cx, pointer, edged_macos::modifiers_held());
+    }
+
+    fn moved_with_modifiers(
+        &mut self,
+        cx: &mut Context<Grab>,
+        pointer: (f64, f64),
+        live_modifiers: Modifiers,
+    ) {
         self.pointer = pointer;
+        // Reconcile against live modifier state in case a key-up already happened
+        // ahead of this queued `Moved` event (or was missed during secure input):
+        // route through `keys_changed` so releasing a flicked Ring gesture commits
+        // its target instead of cancelling.
+        if classify_pointer_step(live_modifiers, self.settings.read(cx)) == PointerStep::Release {
+            if let Some(hold) = &mut self.hold {
+                hold.pointer = pointer;
+            }
+            self.keys_changed(cx, live_modifiers);
+            return;
+        }
+        let Some(hold) = &mut self.hold else {
+            return;
+        };
+        hold.pointer = pointer;
+        if hold.mode == Mode::Arrange {
+            // Once the pointer leaves the ring's dead zone, show the ring immediately
+            // even before `RING_DELAY` elapses.
+            if !hold.ring_visible && Direction::of(hold.offset()).is_some() {
+                hold.ring_visible = true;
+                self.cancel_ring_timer(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if !hold.moving {
+            let (dx, dy) = (pointer.0 - hold.origin.0, pointer.1 - hold.origin.1);
+            if dx.abs().max(dy.abs()) < DEAD_ZONE {
+                return;
+            }
+            hold.moving = true;
+            // A window held is one the user is looking at: in front, as a click would put it.
+            hold.window.focus();
+        }
+        let ready = self
+            .last_apply
+            .is_none_or(|last| last.elapsed() >= MOVE_INTERVAL);
+        if ready {
+            self.apply_motion(cx);
+        } else if self.pending_apply.is_none() {
+            let remaining = MOVE_INTERVAL
+                .saturating_sub(self.last_apply.map_or(Duration::ZERO, |t| t.elapsed()));
+            let this = cx.weak_entity();
+            self.pending_apply = Some(Timer::new(
+                cx,
+                remaining,
+                Listener::new(move |app: &mut App| {
+                    if let Some(grab) = this.upgrade() {
+                        grab.update(app, |grab, cx| {
+                            grab.pending_apply = None;
+                            grab.apply_motion(cx);
+                        });
+                    }
+                }),
+            ));
+        }
+    }
+
+    /// Sends the latest coalesced move or resize frame to the held window.
+    fn apply_motion(&mut self, cx: &mut Context<Grab>) {
+        let pointer = self.pointer;
         let settings = self.settings.read(cx);
         let stays_on_screen = match self.hold.as_ref().map(|hold| hold.mode) {
             Some(Mode::Move) => settings.move_stays_on_screen,
@@ -318,18 +540,11 @@ impl Grab {
             .read(cx)
             .screen_at(pointer)
             .map(|screen| screen.visible_frame);
-        let Some(hold) = &mut self.hold else {
+        let Some(hold) = &self.hold else {
             return;
         };
-        hold.pointer = pointer;
         if !hold.moving {
-            let (dx, dy) = (pointer.0 - hold.origin.0, pointer.1 - hold.origin.1);
-            if dx.abs().max(dy.abs()) < DEAD_ZONE {
-                return;
-            }
-            hold.moving = true;
-            // A window held is one the user is looking at: in front, as a click would put it.
-            hold.window.focus();
+            return;
         }
         let mut frame = hold.frame_now();
         if stays_on_screen {
@@ -343,21 +558,51 @@ impl Grab {
         match hold.mode {
             Mode::Move => hold.window.set_position(frame.x, frame.y),
             Mode::Resize => {
-                if hold.corner.left || hold.corner.top {
-                    hold.window.set_position(frame.x, frame.y);
-                }
                 hold.window.set_size(frame.width, frame.height);
+                if hold.corner.left || hold.corner.top {
+                    let (actual_w, actual_h) =
+                        hold.window.size().unwrap_or((frame.width, frame.height));
+                    let (x, y) = anchor_resized_origin(&frame, hold.corner, actual_w, actual_h);
+                    hold.window.set_position(x, y);
+                }
             }
-            // The ring shows the zone; the window moves once the keys are let go.
             Mode::Arrange => {}
         }
+        self.last_apply = Some(Instant::now());
+        self.last_applied_pointer = Some(pointer);
         cx.notify();
     }
 
-    /// Lets go of the window, putting it in the zone the pointer picked if the hold was
-    /// an arranging one.
+    /// Cancels an active hold without applying any Ring destination.
+    fn cancel(&mut self, cx: &mut Context<Grab>) {
+        self.pointer_watch = None;
+        self.last_applied_pointer = None;
+        self.cancel_pending_apply(cx);
+        self.cancel_ring_timer(cx);
+        if self.hold.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Lets go of the window, flushing any unapplied Move/Resize pointer delta
+    /// (whether or not a coalescing timer was pending) and putting the window
+    /// in the zone the pointer picked if the hold was an arranging one.
     fn let_go(&mut self, cx: &mut Context<Grab>) {
         self.pointer_watch = None;
+        self.cancel_pending_apply(cx);
+        let needs_final_apply = self.hold.as_ref().is_some_and(|hold| {
+            needs_final_motion_flush(
+                hold.mode,
+                hold.moving,
+                self.last_applied_pointer,
+                hold.pointer,
+            )
+        });
+        if needs_final_apply {
+            self.apply_motion(cx);
+        }
+        self.last_applied_pointer = None;
+        self.cancel_ring_timer(cx);
         let Some(hold) = self.hold.take() else {
             return;
         };
@@ -369,12 +614,49 @@ impl Grab {
         cx.notify();
     }
 
-    /// The usable area of the screen a window is on.
+    fn schedule_ring_reveal(&mut self, cx: &mut Context<Grab>) {
+        self.cancel_ring_timer(cx);
+        let this = cx.weak_entity();
+        self.ring_timer = Some(Timer::new(
+            cx,
+            RING_DELAY,
+            Listener::new(move |app: &mut App| {
+                if let Some(grab) = this.upgrade() {
+                    grab.update(app, |grab, cx| {
+                        grab.ring_timer = None;
+                        if let Some(hold) = &mut grab.hold
+                            && hold.mode == Mode::Arrange
+                            && !hold.ring_visible
+                        {
+                            hold.ring_visible = true;
+                            cx.notify();
+                        }
+                    });
+                }
+            }),
+        ));
+    }
+
+    fn cancel_ring_timer(&mut self, cx: &mut Context<Grab>) {
+        if let Some(timer) = self.ring_timer.take() {
+            timer.cancel(cx);
+        }
+    }
+
+    fn cancel_pending_apply(&mut self, cx: &mut Context<Grab>) {
+        if let Some(timer) = self.pending_apply.take() {
+            timer.cancel(cx);
+        }
+    }
+
+    /// The usable area of the screen a window is on, minus the collapsed panel strip
+    /// so Ring destinations never fight `Clearing`.
     fn usable_area_of(&self, cx: &Context<Grab>, window: &Window) -> Option<Frame> {
+        let side = self.settings.read(cx).panel_side;
         self.desktop
             .read(cx)
             .screen_of(window)
-            .map(|screen: &Screen| screen.visible_frame)
+            .map(|screen: &Screen| ring_usable_area(screen.visible_frame, side))
     }
 }
 
@@ -521,7 +803,129 @@ mod tests {
         let corner = Corner::nearest(&frame(), (480.0, 480.0));
         assert!(!corner.left && !corner.top);
         let dragged = resized(&frame(), corner, -500.0, -500.0);
-        assert_eq!((dragged.width, dragged.height), (MIN_SIZE, MIN_SIZE));
+        assert_eq!(dragged.width, MIN_SIZE);
+        assert_eq!(dragged.height, MIN_SIZE);
         assert_eq!((dragged.x, dragged.y), (100.0, 200.0));
+    }
+
+    #[test]
+    fn releasing_one_key_of_a_superset_chord_does_not_switch_mode() {
+        let single = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let pair = Modifiers {
+            control: true,
+            command: true,
+            ..Modifiers::default()
+        };
+        assert!(should_switch_mode(single, pair));
+        assert!(!should_switch_mode(pair, single));
+    }
+
+    #[test]
+    fn clamped_resize_keeps_opposite_corner_fixed_and_overflowing_window_does_not_jump() {
+        let corner = Corner {
+            left: true,
+            top: true,
+        };
+        // Normal window: x=100, y=200, w=400, h=300 => right=500, bottom=500.
+        // Shrinking from top-left to 150x150, app clamps minimum size to 250x220.
+        let target = Frame {
+            x: 350.0,
+            y: 350.0,
+            width: 150.0,
+            height: 150.0,
+        };
+        let (x, y) = anchor_resized_origin(&target, corner, 250.0, 220.0);
+        assert_eq!(x + 250.0, target.right());
+        assert_eq!(y + 220.0, target.bottom());
+
+        // Overflowing window (x=1000, w=600 on 1440-wide screen) clamped by
+        // `kept_within` to x=1000, w=440: must not jump right when app accepts 440.
+        let usable = Frame {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        };
+        let overflowing = Frame {
+            x: 1000.0,
+            y: 100.0,
+            width: 600.0,
+            height: 400.0,
+        };
+        let clamped = kept_within(&overflowing, &usable);
+        let (x, y) = anchor_resized_origin(&clamped, corner, clamped.width, clamped.height);
+        assert_eq!((x, y), (1000.0, 100.0));
+    }
+
+    #[test]
+    fn ring_usable_area_subtracts_panel_strip() {
+        let usable = Frame {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 875.0,
+        };
+        let right = ring_usable_area(usable, Side::Right);
+        assert_eq!((right.x, right.width), (0.0, 1440.0 - STRIP_WIDTH));
+        let left = ring_usable_area(usable, Side::Left);
+        assert_eq!((left.x, left.width), (STRIP_WIDTH, 1440.0 - STRIP_WIDTH));
+    }
+
+    #[test]
+    fn queued_move_after_modifier_release_triggers_release_not_cancel() {
+        let settings = Settings::for_test();
+        let arrange = Modifiers {
+            control: true,
+            command: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            classify_pointer_step(arrange, &settings),
+            PointerStep::Continue
+        );
+        assert_eq!(
+            classify_pointer_step(Modifiers::default(), &settings),
+            PointerStep::Release
+        );
+    }
+
+    #[test]
+    fn move_and_resize_flush_unapplied_final_pointer_even_without_pending_timer() {
+        assert!(needs_final_motion_flush(
+            Mode::Move,
+            true,
+            Some((100.0, 100.0)),
+            (145.0, 100.0),
+        ));
+        assert!(needs_final_motion_flush(
+            Mode::Resize,
+            true,
+            None,
+            (145.0, 100.0),
+        ));
+        // Already applied at the same pointer -> no redundant IPC.
+        assert!(!needs_final_motion_flush(
+            Mode::Move,
+            true,
+            Some((145.0, 100.0)),
+            (145.0, 100.0),
+        ));
+        // Arrange applies its zone on release, never motion frames.
+        assert!(!needs_final_motion_flush(
+            Mode::Arrange,
+            true,
+            Some((100.0, 100.0)),
+            (145.0, 100.0),
+        ));
+        // Still inside dead zone -> never move.
+        assert!(!needs_final_motion_flush(
+            Mode::Move,
+            false,
+            None,
+            (102.0, 100.0),
+        ));
     }
 }

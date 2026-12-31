@@ -19,11 +19,12 @@
 //! pointer, so the edge is watched for it instead, and the panel comes out
 //! from there as it does from the strip.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use edged_core::{Core, PanelReveal};
-use edged_macos::{Screen, Side};
+use edged_macos::{InputObserver, Screen, Side};
 use waft::{
     AlignmentGeometry, App, BuildContext, Column, CrossAxisAlignment, Handle, InheritedWidget,
     IntoWidget, LayoutBuilder, LimitedBox, Listener, MainAxisSize, MediaQuery, MouseRegion,
@@ -114,19 +115,34 @@ pub fn window_config(screen: &Screen, side: Side) -> WindowConfig {
     }
 }
 
+/// The screen bounds the panel aligns against: full physical screen bounds while
+/// tucked under a full-screen window (where macOS hides the Dock), otherwise the
+/// desktop's `visible_frame`.
+fn panel_bounds(screen: &Screen, tucked: bool) -> &edged_macos::Frame {
+    if tucked {
+        &screen.frame
+    } else {
+        &screen.visible_frame
+    }
+}
+
 /// Where a panel of this width and height sits: against one edge of the
-/// screen's usable area, centred on its height, never taller than that area
+/// desktop's usable area, centred on its height, never taller than that area
 /// less a margin.
 pub fn frame_for(screen: &Screen, side: Side, width: f64, height: f64) -> Rect {
-    let usable = &screen.visible_frame;
-    let height = height.min(usable.height - 2.0 * MARGIN).max(1.0);
+    frame_for_panel(screen, side, false, width, height)
+}
+
+fn frame_for_panel(screen: &Screen, side: Side, tucked: bool, width: f64, height: f64) -> Rect {
+    let bounds = panel_bounds(screen, tucked);
+    let height = height.min(bounds.height - 2.0 * MARGIN).max(1.0);
     let left = match side {
-        Side::Right => usable.right() - width,
-        Side::Left => usable.x,
+        Side::Right => bounds.right() - width,
+        Side::Left => bounds.x,
     };
     Rect::from_ltwh(
         left,
-        usable.y + (usable.height - height) / 2.0,
+        bounds.y + (bounds.height - height) / 2.0,
         width,
         height,
     )
@@ -140,19 +156,68 @@ fn is_on(frame: &Rect, x: f64, y: f64) -> bool {
         && y <= frame.bottom + POINTER_MARGIN
 }
 
+/// Screen-space rectangle where a tucked panel wakes up when the pointer reaches
+/// the physical screen's edge, cached in a `Cell` so the global mouse-move
+/// callback can discard out-of-zone moves without posting to the UI loop.
+#[derive(Clone, Copy, Debug)]
+struct EdgeHotZone {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl EdgeHotZone {
+    /// A crisp strip along the physical screen edge (`screen.frame`), matching
+    /// full-screen geometry where the Dock is hidden so full-screen scrollbars
+    /// are never stolen and adjacent side-by-side displays cannot trigger it.
+    fn for_panel(screen: &Screen, side: Side, frame: &Rect) -> Self {
+        let (min_x, max_x) = match side {
+            Side::Right => (
+                screen.frame.right() - EDGE_ZONE,
+                screen.frame.right() + EDGE_ZONE,
+            ),
+            Side::Left => (screen.frame.x - EDGE_ZONE, screen.frame.x + EDGE_ZONE),
+        };
+        Self {
+            min_x,
+            max_x,
+            min_y: frame.top - POINTER_MARGIN,
+            max_y: frame.bottom + POINTER_MARGIN,
+        }
+    }
+
+    fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+}
+
 /// Whether a point is at the screen's edge the panel sits at, level with the frame.
 fn is_at_edge(screen: &Screen, side: Side, frame: &Rect, x: f64, y: f64) -> bool {
-    let usable = &screen.visible_frame;
-    let at_edge = match side {
-        Side::Right => x >= usable.right() - EDGE_ZONE,
-        Side::Left => x <= usable.x + EDGE_ZONE,
-    };
-    at_edge && y >= frame.top - POINTER_MARGIN && y <= frame.bottom + POINTER_MARGIN
+    EdgeHotZone::for_panel(screen, side, frame).contains(x, y)
 }
 
 /// The width the panel rests at: the strip, or a hair while tucked.
 fn resting_width(tucked: bool) -> f64 {
     if tucked { TUCK_WIDTH } else { STRIP_WIDTH }
+}
+
+/// The single geometric invariant of a panel window: derived purely from screen
+/// geometry, edge, expansion/tuck state, permission state, and content height.
+fn desired_frame(
+    screen: &Screen,
+    side: Side,
+    expanded: bool,
+    tucked: bool,
+    trusted: bool,
+    content_height: f64,
+) -> Rect {
+    let width = if expanded || !trusted {
+        PANEL_WIDTH
+    } else {
+        resting_width(tucked)
+    };
+    frame_for_panel(screen, side, tucked, width, content_height)
 }
 
 /// A slide the host animates, or none when there is no motion to show.
@@ -203,6 +268,11 @@ impl InheritedWidget for PanelGeometry {
 pub struct EdgePanel {
     pub core: Core,
     pub display_id: u32,
+    /// Current screen geometry; changes trigger frame reconciliation.
+    pub screen: Screen,
+    /// Monotonic revision bumped on display changes and wake so panels re-assert
+    /// their edge position even if AppKit drifted them while `visible_frame` stayed equal.
+    pub screen_revision: u64,
     /// Whether the screen shows a full-screen window, which owns it whole
     /// and has the panel keep out of sight.
     pub tucked: bool,
@@ -233,9 +303,14 @@ pub struct EdgePanelState {
     placed: bool,
     /// What the content last measured, which is the window's height.
     content_height: f64,
-    /// The look for the pointer: for its leaving while the panel is out, for
-    /// its reaching the edge while the panel is tucked.
+    /// The look for the pointer while the panel is out.
     watching: Option<Timer>,
+    /// Event-driven pointer observer while the panel is tucked under a full-screen
+    /// window: zero idle wakeups when the pointer is still.
+    edge_watch: Option<InputObserver>,
+    /// Cached edge trigger box checked synchronously inside `edge_watch` so
+    /// ordinary mouse moves away from the edge never post to `App`.
+    edge_zone: Rc<Cell<Option<EdgeHotZone>>>,
     /// The moment a tucked panel that slid back in goes invisible.
     hiding: Option<Timer>,
     /// How many looks in a row have missed the pointer.
@@ -256,6 +331,8 @@ impl StatefulWidget for EdgePanel {
             placed: false,
             content_height: INITIAL_HEIGHT,
             watching: None,
+            edge_watch: None,
+            edge_zone: Rc::new(Cell::new(None)),
             hiding: None,
             away: 0,
         }
@@ -267,47 +344,56 @@ impl State for EdgePanelState {
     waft::state_accessors!();
 
     /// The window is reachable from here on; a panel born under a full-screen
-    /// window tucks at once.
+    /// window tucks at once, otherwise aligns itself with its screen's edge.
     fn did_change_dependencies(self: Handle<Self>, app: &mut App) {
         if app.get(self).placed {
             return;
         }
         app.get_mut(self).placed = true;
-        if app.get(self).tucked
-            && let Some((window, screen)) = window_and_screen(self, app)
-        {
+        let Some((window, screen)) = window_and_screen(self, app) else {
+            return;
+        };
+        if app.get(self).tucked {
             tuck(self, app, &window, &screen);
+        } else {
+            reconcile_frame(self, app, &window, &screen, Some(Duration::ZERO));
         }
     }
 
     fn did_update_widget(self: Handle<Self>, app: &mut App, old_widget: &EdgePanel) {
-        let layout = self.widget(app).layout;
+        let (layout, tucked, screen_changed) = {
+            let widget = self.widget(app);
+            (
+                widget.layout,
+                widget.tucked,
+                widget.screen.frame != old_widget.screen.frame
+                    || widget.screen.visible_frame != old_widget.screen.visible_frame
+                    || widget.screen_revision != old_widget.screen_revision
+                    || widget.layout.side != old_widget.layout.side,
+            )
+        };
         app.get_mut(self).layout = layout;
-        let tucked = self.widget(app).tucked;
-        if tucked == old_widget.tucked {
-            return;
+        let tucked_changed = tucked != old_widget.tucked;
+        if tucked_changed {
+            app.get_mut(self).tucked = tucked;
         }
-        app.get_mut(self).tucked = tucked;
         let Some((window, screen)) = window_and_screen(self, app) else {
             return;
         };
-        if tucked {
-            tuck(self, app, &window, &screen);
-        } else {
-            untuck(self, app, &window, &screen);
+        if tucked_changed {
+            if tucked {
+                tuck(self, app, &window, &screen);
+            } else {
+                untuck(self, app, &window, &screen);
+            }
+        } else if screen_changed {
+            reconcile_frame(self, app, &window, &screen, Some(Duration::ZERO));
         }
     }
 
     fn dispose(self: Handle<Self>, app: &mut App) {
-        for timer in [
-            app.get_mut(self).watching.take(),
-            app.get_mut(self).hiding.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            timer.cancel(app);
-        }
+        cancel_watching(self, app);
+        cancel_hiding(self, app);
     }
 
     fn build(self: Handle<Self>, app: &mut App, context: BuildContext) -> WidgetRef {
@@ -336,54 +422,114 @@ impl State for EdgePanelState {
 
         let this = self;
         let enter = {
-            let (window, screen) = (Rc::clone(&window), screen.clone());
-            Rc::new(move |app: &mut App, _event| slide_out(this, app, &window, &screen))
-        };
-        // An exit is believed only where the pointer has left in truth: the
-        // window sends one for its own resizing under a still pointer too.
-        let exit = {
-            let (window, screen) = (Rc::clone(&window), screen.clone());
+            let window = Rc::clone(&window);
             Rc::new(move |app: &mut App, _event| {
-                if app.get(this).expanded && !pointer_on_panel(this, app, &screen) {
-                    slide_in(this, app, &window, &screen);
+                if let Some(screen) = live_screen(this, app) {
+                    slide_out(this, app, &window, &screen);
+                }
+            })
+        };
+        // Leaving does not collapse immediately: `look_for_pointer` provides the
+        // corner-crossing grace period and keeps the panel open while a native
+        // popup menu is active.
+        let exit = {
+            let window = Rc::clone(&window);
+            Rc::new(move |app: &mut App, _event| {
+                if app.get(this).expanded && app.get(this).watching.is_none() {
+                    look_for_pointer(this, app, Rc::clone(&window));
                 }
             })
         };
         let measured: SizeChangedCallback = {
-            let (window, screen) = (Rc::clone(&window), screen.clone());
+            let window = Rc::clone(&window);
             Rc::new(move |app: &mut App, _was: Size, now: Size| {
-                follow_height(this, app, &window, &screen, trusted, now.height())
+                if let Some(screen) = live_screen(this, app) {
+                    follow_height(this, app, &window, &screen, now.height());
+                }
             })
         };
+        let tucked = app.get(this).tucked;
         MouseRegion::new()
             .on_enter(enter)
             .on_exit(exit)
-            .child(body(content, height_cap(&screen), measured, layout))
+            .child(body(content, height_cap(&screen, tucked), measured, layout))
             .into_widget()
     }
+}
+
+/// The current `Screen` for this panel from the desktop model.
+fn live_screen(this: Handle<EdgePanelState>, app: &App) -> Option<Screen> {
+    let (core, display_id) = {
+        let state = app.get(this);
+        (state.core.clone(), state.display_id)
+    };
+    core.desktop.read(app).screen(display_id).cloned()
 }
 
 /// The panel's window and screen, once it is in a window and its screen is known.
 fn window_and_screen(this: Handle<EdgePanelState>, app: &mut App) -> Option<(WindowRef, Screen)> {
     let context = this.context(app);
     let window = WindowScope::maybe_of(app, context)?;
-    let (core, display_id) = {
-        let state = app.get(this);
-        (state.core.clone(), state.display_id)
-    };
-    let screen = core.desktop.read(app).screen(display_id).cloned()?;
+    let screen = live_screen(this, app)?;
     Some((window, screen))
 }
 
-/// The edge the panel sits at.
-fn side_of(this: Handle<EdgePanelState>, app: &App) -> Side {
-    app.get(this).layout.side
+fn cancel_watching(this: Handle<EdgePanelState>, app: &mut App) {
+    if let Some(timer) = app.get_mut(this).watching.take() {
+        timer.cancel(app);
+    }
+    let state = app.get_mut(this);
+    state.edge_zone.set(None);
+    state.edge_watch = None;
+}
+
+fn cancel_hiding(this: Handle<EdgePanelState>, app: &mut App) {
+    if let Some(timer) = app.get_mut(this).hiding.take() {
+        timer.cancel(app);
+    }
+}
+
+/// Applies the panel's single geometric invariant to its window.
+fn reconcile_frame(
+    this: Handle<EdgePanelState>,
+    app: &App,
+    window: &WindowRef,
+    screen: &Screen,
+    animation: Option<Duration>,
+) {
+    let (side, expanded, tucked, content_height, trusted, has_edge_watch, edge_zone) = {
+        let state = app.get(this);
+        let trusted = state.core.permissions.read(app).accessibility;
+        (
+            state.layout.side,
+            state.expanded,
+            state.tucked,
+            state.content_height,
+            trusted,
+            state.edge_watch.is_some(),
+            Rc::clone(&state.edge_zone),
+        )
+    };
+    window.set_frame(
+        desired_frame(screen, side, expanded, tucked, trusted, content_height),
+        animation,
+    );
+    if has_edge_watch && tucked && !expanded {
+        let frame = frame_for_panel(screen, side, true, PANEL_WIDTH, content_height);
+        edge_zone.set(Some(EdgeHotZone::for_panel(screen, side, &frame)));
+    }
 }
 
 /// Whether the pointer is on the panel at its full width.
 fn pointer_on_panel(this: Handle<EdgePanelState>, app: &App, screen: &Screen) -> bool {
     let state = app.get(this);
-    let frame = frame_for(screen, state.layout.side, PANEL_WIDTH, state.content_height);
+    let frame = frame_for_panel(
+        screen,
+        state.layout.side,
+        state.tucked,
+        PANEL_WIDTH,
+        state.content_height,
+    );
     edged_macos::pointer_location().is_some_and(|(x, y)| is_on(&frame, x, y))
 }
 
@@ -418,33 +564,25 @@ fn body(content: WidgetRef, cap: f64, measured: SizeChangedCallback, layout: Lay
 }
 
 /// The tallest the panel may be on this screen.
-fn height_cap(screen: &Screen) -> f64 {
-    screen.visible_frame.height - 2.0 * MARGIN
+fn height_cap(screen: &Screen, tucked: bool) -> f64 {
+    panel_bounds(screen, tucked).height - 2.0 * MARGIN
 }
 
 /// Sizes the window to the content, at whatever width the panel is at.
+/// Uses a zero-duration animator update so an active slide animation does not
+/// overwrite the new height with its old end frame.
 fn follow_height(
     this: Handle<EdgePanelState>,
     app: &mut App,
     window: &WindowRef,
     screen: &Screen,
-    trusted: bool,
     height: f64,
 ) {
     if (app.get(this).content_height - height).abs() < 0.5 {
         return;
     }
     app.get_mut(this).content_height = height;
-    let (side, width) = {
-        let state = app.get(this);
-        let width = if state.expanded || !trusted {
-            PANEL_WIDTH
-        } else {
-            resting_width(state.tucked)
-        };
-        (state.layout.side, width)
-    };
-    window.set_frame(frame_for(screen, side, width, height), None);
+    reconcile_frame(this, app, window, screen, Some(Duration::ZERO));
 }
 
 /// Slides the panel out and starts looking for the pointer to leave.
@@ -452,9 +590,8 @@ fn slide_out(this: Handle<EdgePanelState>, app: &mut App, window: &WindowRef, sc
     if app.get(this).expanded {
         return;
     }
-    if let Some(timer) = app.get_mut(this).hiding.take() {
-        timer.cancel(app);
-    }
+    cancel_hiding(this, app);
+    cancel_watching(this, app);
     this.set_state(app, |state| {
         state.expanded = true;
         state.away = 0;
@@ -462,36 +599,38 @@ fn slide_out(this: Handle<EdgePanelState>, app: &mut App, window: &WindowRef, sc
     if app.get(this).tucked {
         set_visible(window, true);
     }
-    let height = app.get(this).content_height;
-    window.set_frame(
-        frame_for(screen, side_of(this, app), PANEL_WIDTH, height),
-        slide(motion_of(this, app).slide_out),
-    );
-    look_for_pointer(this, app, Rc::clone(window), screen.clone());
+    let duration = motion_of(this, app).slide_out;
+    reconcile_frame(this, app, window, screen, slide(duration));
+    look_for_pointer(this, app, Rc::clone(window));
 }
 
 /// Looks once for the pointer after the poll interval, and again while it is
 /// found; slides the panel in once it has been missed enough times in a row.
-fn look_for_pointer(
-    this: Handle<EdgePanelState>,
-    app: &mut App,
-    window: WindowRef,
-    screen: Screen,
-) {
+fn look_for_pointer(this: Handle<EdgePanelState>, app: &mut App, window: WindowRef) {
+    cancel_watching(this, app);
     let timer = Timer::new(
         app,
         POINTER_POLL,
         Listener::new(move |app: &mut App| {
+            app.get_mut(this).watching = None;
             if !app.get(this).expanded {
                 return;
             }
+            if menus::any_open() {
+                app.get_mut(this).away = 0;
+                look_for_pointer(this, app, Rc::clone(&window));
+                return;
+            }
+            let Some(screen) = live_screen(this, app) else {
+                return;
+            };
             let found = pointer_on_panel(this, app, &screen);
             let away = if found { 0 } else { app.get(this).away + 1 };
             app.get_mut(this).away = away;
             if away >= AWAY_LOOKS {
                 slide_in(this, app, &window, &screen);
             } else {
-                look_for_pointer(this, app, Rc::clone(&window), screen.clone());
+                look_for_pointer(this, app, Rc::clone(&window));
             }
         }),
     );
@@ -502,81 +641,61 @@ fn look_for_pointer(
 /// out. A tucked panel slides in to a hair and then goes invisible, and the
 /// edge is watched for the pointer again.
 fn slide_in(this: Handle<EdgePanelState>, app: &mut App, window: &WindowRef, screen: &Screen) {
+    cancel_watching(this, app);
     let core = app.get(this).core.clone();
     let trusted = core.permissions.read(app).accessibility;
     core.previews
         .update(app, |previews, cx| previews.dismiss(cx));
     this.set_state(app, |state| {
         state.expanded = false;
-        state.watching = None;
     });
     if !trusted {
         return;
     }
     let tucked = app.get(this).tucked;
-    let height = app.get(this).content_height;
     let duration = motion_of(this, app).slide_in;
-    window.set_frame(
-        frame_for(screen, side_of(this, app), resting_width(tucked), height),
-        slide(duration),
-    );
+    reconcile_frame(this, app, window, screen, slide(duration));
     if tucked {
-        hide_after(this, app, Rc::clone(window), screen.clone(), duration);
+        hide_after(this, app, Rc::clone(window), duration);
     }
 }
 
 /// Tucks the panel for a full-screen window: in to a hair, then invisible,
-/// with the edge watched for the pointer. A panel that is out tucks once it
-/// slides in; one waiting for access stays out.
+/// with the edge watched for the pointer. A panel that is out re-aligns to the
+/// full-screen bounds right away and tucks once it slides in; one waiting for
+/// access stays out.
 fn tuck(this: Handle<EdgePanelState>, app: &mut App, window: &WindowRef, screen: &Screen) {
     let trusted = app.get(this).core.permissions.read(app).accessibility;
     if app.get(this).expanded || !trusted {
+        reconcile_frame(this, app, window, screen, Some(Duration::ZERO));
         return;
     }
-    let height = app.get(this).content_height;
     let duration = motion_of(this, app).slide_in;
-    window.set_frame(
-        frame_for(screen, side_of(this, app), TUCK_WIDTH, height),
-        slide(duration),
-    );
-    hide_after(this, app, Rc::clone(window), screen.clone(), duration);
+    reconcile_frame(this, app, window, screen, slide(duration));
+    hide_after(this, app, Rc::clone(window), duration);
 }
 
 /// Brings a tucked panel back to the strip, where the pointer reaches it on
 /// its own.
 fn untuck(this: Handle<EdgePanelState>, app: &mut App, window: &WindowRef, screen: &Screen) {
-    for timer in [
-        app.get_mut(this).hiding.take(),
-        (!app.get(this).expanded)
-            .then(|| app.get_mut(this).watching.take())
-            .flatten(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        timer.cancel(app);
+    cancel_hiding(this, app);
+    if !app.get(this).expanded {
+        cancel_watching(this, app);
     }
     set_visible(window, true);
     let trusted = app.get(this).core.permissions.read(app).accessibility;
     if app.get(this).expanded || !trusted {
+        reconcile_frame(this, app, window, screen, Some(Duration::ZERO));
         return;
     }
-    let height = app.get(this).content_height;
-    window.set_frame(
-        frame_for(screen, side_of(this, app), STRIP_WIDTH, height),
-        slide(motion_of(this, app).slide_in),
-    );
+    let duration = motion_of(this, app).slide_in;
+    reconcile_frame(this, app, window, screen, slide(duration));
 }
 
 /// Once a slide in has ended, makes the tucked panel invisible and starts
 /// watching the edge for the pointer.
-fn hide_after(
-    this: Handle<EdgePanelState>,
-    app: &mut App,
-    window: WindowRef,
-    screen: Screen,
-    duration: Duration,
-) {
+fn hide_after(this: Handle<EdgePanelState>, app: &mut App, window: WindowRef, duration: Duration) {
+    cancel_hiding(this, app);
     let timer = Timer::new(
         app,
         duration,
@@ -587,36 +706,68 @@ fn hide_after(
                 return;
             }
             set_visible(&window, false);
-            watch_edge(this, app, Rc::clone(&window), screen.clone());
+            watch_edge(this, app, Rc::clone(&window));
         }),
     );
     app.get_mut(this).hiding = Some(timer);
 }
 
-/// Looks for the pointer at the screen's edge, level with the panel, and
-/// slides the panel out when it is there; the only way a panel that shows
-/// nothing can be reached.
-fn watch_edge(this: Handle<EdgePanelState>, app: &mut App, window: WindowRef, screen: Screen) {
-    let timer = Timer::new(
-        app,
-        POINTER_POLL,
-        Listener::new(move |app: &mut App| {
-            let state = app.get(this);
-            if state.expanded || !state.tucked {
+/// Watches pointer movement events while the panel is tucked invisible under a
+/// full-screen window, sliding out as soon as the pointer reaches this screen's edge.
+///
+/// Checks the cached [`EdgeHotZone`] synchronously inside the pointer callback so
+/// regular mouse movement away from the edge never wakes the UI run loop.
+fn watch_edge(this: Handle<EdgePanelState>, app: &mut App, window: WindowRef) {
+    cancel_watching(this, app);
+    let edge_zone = Rc::clone(&app.get(this).edge_zone);
+    if let Some(screen) = live_screen(this, app) {
+        let state = app.get(this);
+        let frame = frame_for_panel(
+            &screen,
+            state.layout.side,
+            true,
+            PANEL_WIDTH,
+            state.content_height,
+        );
+        edge_zone.set(Some(EdgeHotZone::for_panel(
+            &screen,
+            state.layout.side,
+            &frame,
+        )));
+    }
+    let async_app = app.to_async();
+    let observer = InputObserver::pointer_moves(move |x, y| {
+        if !edge_zone.get().is_some_and(|hot| hot.contains(x, y)) {
+            return;
+        }
+        let window = Rc::clone(&window);
+        async_app.post(move |app| {
+            if !app.tear_off_receiver_is_live(this) {
                 return;
             }
-            let side = state.layout.side;
-            let frame = frame_for(&screen, side, PANEL_WIDTH, state.content_height);
-            let reached = edged_macos::pointer_location()
-                .is_some_and(|(x, y)| is_at_edge(&screen, side, &frame, x, y));
-            if reached {
-                slide_out(this, app, &window, &screen);
-            } else {
-                watch_edge(this, app, Rc::clone(&window), screen.clone());
+            let (expanded, tucked, side, content_height, sleeping) = {
+                let state = app.get(this);
+                let sleeping = state.core.desktop.read(app).sleeping;
+                (
+                    state.expanded,
+                    state.tucked,
+                    state.layout.side,
+                    state.content_height,
+                    sleeping,
+                )
+            };
+            if expanded || !tucked || sleeping {
+                return;
             }
-        }),
-    );
-    app.get_mut(this).watching = Some(timer);
+            if let Some(screen) = live_screen(this, app) {
+                let frame = frame_for_panel(&screen, side, true, PANEL_WIDTH, content_height);
+                if is_at_edge(&screen, side, &frame, x, y) {
+                    slide_out(this, app, &window, &screen);
+                }
+            }
+        });
+    });
+    app.get_mut(this).edge_watch = Some(observer);
 }
 
 /// Shows or hides the window where it is, without the host's `show`, which
@@ -663,7 +814,7 @@ fn content(
         for space in model.spaces_of(screen) {
             let showing = model.is_showing(space);
             let lines: Vec<WidgetRef> = model
-                .windows_on(space.id)
+                .windows_on_screen(space, screen)
                 .into_iter()
                 .map(|(entry, window)| rows.window(entry, window, showing))
                 .collect();
@@ -756,6 +907,148 @@ mod tests {
             10.0,
             frame.top + 10.0
         ));
+        // Side-by-side monitors: a pointer far past the screen's outer edge on an
+        // adjacent display must not trigger this display's tucked panel.
+        assert!(!is_at_edge(
+            &screen,
+            Side::Right,
+            &frame_for(&screen, Side::Right, PANEL_WIDTH, 400.0),
+            2000.0,
+            frame.top + 10.0
+        ));
+        assert!(!is_at_edge(
+            &screen,
+            Side::Left,
+            &frame,
+            -500.0,
+            frame.top + 10.0
+        ));
+    }
+
+    #[test]
+    fn tucked_fullscreen_panel_aligns_to_physical_edge_even_when_dock_shares_that_side() {
+        let dock_right = Screen {
+            display_id: 1,
+            uuid: String::new(),
+            frame: Frame {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+            visible_frame: Frame {
+                x: 0.0,
+                y: 25.0,
+                width: 1370.0,
+                height: 875.0,
+            },
+            scale: 2.0,
+            is_main: true,
+        };
+        let tucked_expanded = desired_frame(&dock_right, Side::Right, true, true, true, 400.0);
+        // Expanded tucked panel sits flush at physical right edge (1440.0), so the
+        // waking pointer stays on the panel and never bounces shut.
+        assert_eq!(tucked_expanded.right, 1440.0);
+        assert!(is_at_edge(
+            &dock_right,
+            Side::Right,
+            &tucked_expanded,
+            1439.5,
+            tucked_expanded.top + 10.0
+        ));
+        assert!(is_on(&tucked_expanded, 1439.5, tucked_expanded.top + 10.0));
+        // Must NOT trigger 70pt inward at the hidden Dock boundary (full-screen scrollbar).
+        assert!(!is_at_edge(
+            &dock_right,
+            Side::Right,
+            &tucked_expanded,
+            1370.0,
+            tucked_expanded.top + 10.0
+        ));
+        // Adjacent monitor to the right still must not trigger.
+        assert!(!is_at_edge(
+            &dock_right,
+            Side::Right,
+            &tucked_expanded,
+            1500.0,
+            tucked_expanded.top + 10.0
+        ));
+
+        let dock_left = Screen {
+            visible_frame: Frame {
+                x: 70.0,
+                y: 25.0,
+                width: 1370.0,
+                height: 875.0,
+            },
+            ..dock_right
+        };
+        let left_expanded = desired_frame(&dock_left, Side::Left, true, true, true, 400.0);
+        assert_eq!(left_expanded.left, 0.0);
+        assert!(is_at_edge(
+            &dock_left,
+            Side::Left,
+            &left_expanded,
+            0.5,
+            left_expanded.top + 10.0
+        ));
+        assert!(is_on(&left_expanded, 0.5, left_expanded.top + 10.0));
+        assert!(!is_at_edge(
+            &dock_left,
+            Side::Left,
+            &left_expanded,
+            70.0,
+            left_expanded.top + 10.0
+        ));
+        assert!(!is_at_edge(
+            &dock_left,
+            Side::Left,
+            &left_expanded,
+            -100.0,
+            left_expanded.top + 10.0
+        ));
+    }
+
+    #[test]
+    fn desired_frame_follows_screen_resize_and_state() {
+        let narrow = Screen {
+            display_id: 1,
+            uuid: String::new(),
+            frame: Frame {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+            },
+            visible_frame: Frame {
+                x: 0.0,
+                y: 25.0,
+                width: 1440.0,
+                height: 875.0,
+            },
+            scale: 2.0,
+            is_main: true,
+        };
+        let wide = Screen {
+            frame: Frame {
+                width: 1920.0,
+                height: 1080.0,
+                ..narrow.frame
+            },
+            visible_frame: Frame {
+                width: 1920.0,
+                height: 1055.0,
+                ..narrow.visible_frame
+            },
+            ..narrow.clone()
+        };
+        let collapsed_before = desired_frame(&narrow, Side::Right, false, false, true, 400.0);
+        let collapsed_after = desired_frame(&wide, Side::Right, false, false, true, 400.0);
+        assert_eq!(collapsed_before.right, 1440.0);
+        assert_eq!(collapsed_after.right, 1920.0);
+        assert_eq!(collapsed_after.width(), STRIP_WIDTH);
+        let untrusted = desired_frame(&wide, Side::Right, false, false, false, 400.0);
+        assert_eq!(untrusted.width(), PANEL_WIDTH);
     }
 
     #[test]

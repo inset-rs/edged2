@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use edged_macos::{CaptureTarget, ModifierObserver, Picture, Window, WindowId};
 use waft_foundation::{App, Context, Entity, Listener, Timer};
 
+use crate::desktop::Desktop;
 use crate::permissions::Permissions;
 use crate::settings::{PreviewTrigger, Settings};
 
@@ -30,8 +31,10 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// How old the list of windows the system will picture may be before it is
 /// read again for a window it lacks.
 const LIST_AGE: Duration = Duration::from_secs(5);
-/// How many pictures are kept.
-const KEEP: usize = 20;
+/// Maximum retained GPU/IOSurface bytes across cached window pictures (~100 MB).
+const MAX_CACHE_BYTES: usize = 100 * 1024 * 1024;
+/// How long cached pictures remain retained after previews dismiss before freeing.
+const CACHE_IDLE_TTL: Duration = Duration::from_secs(30);
 /// The most pixels a picture is taken with on either side: the window's own
 /// pixels up to what a texture may be, so a picture is as sharp as the window.
 const MAX_SIDE: f64 = 8192.0;
@@ -51,11 +54,13 @@ pub struct Rest {
 }
 
 pub struct Previews {
+    desktop: Entity<Desktop>,
     permissions: Entity<Permissions>,
     settings: Entity<Settings>,
     /// Whether the Command key is held now, for the setting that wants it.
     command_held: bool,
     _modifiers: ModifierObserver,
+    _desktop_watch: waft_foundation::Subscription,
     /// The window the pointer rests on now, whether or not it is shown, so a
     /// change of the Command key can show or take away its preview.
     under_pointer: Option<Rest>,
@@ -69,11 +74,13 @@ pub struct Previews {
     resting: Option<Timer>,
     leaving: Option<Timer>,
     refreshing: Option<Timer>,
+    evicting: Option<Timer>,
 }
 
 impl Previews {
     pub fn start(
         cx: &mut Context<Previews>,
+        desktop: &Entity<Desktop>,
         permissions: &Entity<Permissions>,
         settings: &Entity<Settings>,
     ) -> Previews {
@@ -89,11 +96,26 @@ impl Previews {
                 }
             });
         });
+        let desktop_watch = cx.observe(desktop, |previews: &mut Previews, desktop, cx| {
+            let model = desktop.read(cx);
+            if model.sleeping {
+                previews.dismiss(cx);
+                return;
+            }
+            let live: HashSet<WindowId> = model
+                .applications
+                .iter()
+                .flat_map(|entry| entry.windows.iter().map(|window| window.id))
+                .collect();
+            previews.prune_closed(cx, &live);
+        });
         Previews {
+            desktop: desktop.clone(),
             permissions: permissions.clone(),
             settings: settings.clone(),
             command_held: edged_macos::command_held(),
             _modifiers: modifiers,
+            _desktop_watch: desktop_watch,
             under_pointer: None,
             targets: HashMap::new(),
             listed: None,
@@ -104,6 +126,28 @@ impl Previews {
             resting: None,
             leaving: None,
             refreshing: None,
+            evicting: None,
+        }
+    }
+
+    /// Drops cached pictures for windows that closed and dismisses the preview
+    /// immediately if the hovered window itself disappeared.
+    fn prune_closed(&mut self, cx: &mut Context<Previews>, live: &HashSet<WindowId>) {
+        self.pictures.retain(|id, _| live.contains(id));
+        self.targets.retain(|id, _| live.contains(id));
+        if self
+            .under_pointer
+            .as_ref()
+            .is_some_and(|rest| !live.contains(&rest.window.id))
+        {
+            self.under_pointer = None;
+        }
+        if self
+            .showing
+            .as_ref()
+            .is_some_and(|rest| !live.contains(&rest.window.id))
+        {
+            self.dismiss(cx);
         }
     }
 
@@ -188,12 +232,17 @@ impl Previews {
     }
 
     fn show(&mut self, cx: &mut Context<Previews>, mut rest: Rest) {
-        // The frame the row was built with may be a moment old; the preview
-        // goes where the window is now.
-        rest.window.refresh();
+        if let Some(timer) = self.evicting.take() {
+            timer.cancel(cx);
+        }
+        // Prefer the freshest cached frame from Desktop without blocking the
+        // main thread on an AX IPC round trip.
+        if let Some(fresh) = self.desktop.read(cx).window(rest.window.id) {
+            rest.window = fresh.clone();
+        }
         self.showing = Some(rest.clone());
         cx.notify();
-        self.ensure_picture(cx, &rest);
+        self.ensure_picture(cx, &rest, false);
         self.schedule_refresh(cx);
     }
 
@@ -202,8 +251,26 @@ impl Previews {
             if let Some(timer) = self.refreshing.take() {
                 timer.cancel(cx);
             }
+            self.schedule_eviction(cx);
             cx.notify();
         }
+    }
+
+    /// Releases cached IOSurface pictures after the panel stays idle for `CACHE_IDLE_TTL`.
+    fn schedule_eviction(&mut self, cx: &mut Context<Previews>) {
+        if let Some(timer) = self.evicting.take() {
+            timer.cancel(cx);
+        }
+        if self.pictures.is_empty() {
+            return;
+        }
+        self.evicting = Some(schedule(cx, CACHE_IDLE_TTL, |previews, cx| {
+            previews.evicting = None;
+            if previews.showing.is_none() && !previews.pictures.is_empty() {
+                previews.pictures.clear();
+                cx.notify();
+            }
+        }));
     }
 
     /// Takes the picture again while the pointer stays, unless the window is
@@ -214,17 +281,21 @@ impl Previews {
         }
         self.refreshing = Some(schedule(cx, REFRESH, |previews, cx| {
             previews.refreshing = None;
+            if previews.desktop.read(cx).sleeping {
+                previews.dismiss(cx);
+                return;
+            }
             let Some(rest) = previews.showing.clone() else {
                 return;
             };
             if !rest.window.is_minimized {
-                previews.ensure_picture(cx, &rest);
+                previews.ensure_picture(cx, &rest, true);
             }
             previews.schedule_refresh(cx);
         }));
     }
 
-    fn ensure_picture(&mut self, cx: &mut Context<Previews>, rest: &Rest) {
+    fn ensure_picture(&mut self, cx: &mut Context<Previews>, rest: &Rest, force: bool) {
         if !self.available(cx) {
             return;
         }
@@ -232,10 +303,11 @@ impl Previews {
         if self.in_flight.contains(&id) {
             return;
         }
-        let fresh = self
-            .pictures
-            .get(&id)
-            .is_some_and(|preview| preview.taken.elapsed() < REFRESH);
+        let fresh = !force
+            && self
+                .pictures
+                .get(&id)
+                .is_some_and(|preview| preview.taken.elapsed() < REFRESH);
         if fresh {
             return;
         }
@@ -308,10 +380,14 @@ impl Previews {
             return;
         };
         self.keep(id, picture);
+        if self.showing.is_none() {
+            self.schedule_eviction(cx);
+        }
         cx.notify();
     }
 
-    /// Keeps a picture, letting the oldest go once there are too many.
+    /// Keeps a picture, evicting the oldest entries (other than the one currently
+    /// shown) until retained BGRA bytes stay within `MAX_CACHE_BYTES`.
     fn keep(&mut self, id: WindowId, picture: Picture) {
         self.pictures.insert(
             id,
@@ -320,24 +396,57 @@ impl Previews {
                 taken: Instant::now(),
             },
         );
-        while self.pictures.len() > KEEP {
-            let Some(oldest) = self
-                .pictures
-                .iter()
-                .min_by_key(|(_, preview)| preview.taken)
-                .map(|(id, _)| *id)
-            else {
-                break;
-            };
-            self.pictures.remove(&oldest);
-        }
+        let pinned = self
+            .showing
+            .as_ref()
+            .map(|rest| rest.window.id)
+            .or(Some(id));
+        evict_to_budget(&mut self.pictures, pinned, MAX_CACHE_BYTES);
+    }
+}
+
+fn picture_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+}
+
+fn evict_to_budget(
+    pictures: &mut HashMap<WindowId, Preview>,
+    pinned: Option<WindowId>,
+    budget: usize,
+) {
+    let mut total: usize = pictures
+        .values()
+        .map(|p| picture_bytes(p.picture.width, p.picture.height))
+        .sum();
+    while total > budget {
+        let Some((oldest_id, bytes)) = pictures
+            .iter()
+            .filter(|(id, _)| Some(**id) != pinned)
+            .min_by_key(|(_, preview)| preview.taken)
+            .map(|(id, preview)| {
+                (
+                    *id,
+                    picture_bytes(preview.picture.width, preview.picture.height),
+                )
+            })
+        else {
+            break;
+        };
+        pictures.remove(&oldest_id);
+        total = total.saturating_sub(bytes);
     }
 }
 
 /// The pixels a picture is worth: the window's size on its screen, capped.
 fn picture_size(rest: &Rest) -> (u32, u32) {
-    let width = rest.window.frame.width * rest.scale;
-    let height = rest.window.frame.height * rest.scale;
+    picture_size_for(rest.window.frame, rest.scale)
+}
+
+fn picture_size_for(frame: edged_macos::Frame, scale: f64) -> (u32, u32) {
+    let width = frame.width * scale;
+    let height = frame.height * scale;
     let longest = width.max(height).max(1.0);
     let fit = (MAX_SIDE / longest).min(1.0);
     ((width * fit).round() as u32, (height * fit).round() as u32)
@@ -373,15 +482,13 @@ mod tests {
             width,
             height,
         };
-        assert_eq!(picture_size_of(frame(800.0, 600.0), 2.0), (1600, 1200));
-        assert_eq!(picture_size_of(frame(5000.0, 2000.0), 2.0), (8192, 3277));
+        assert_eq!(picture_size_for(frame(800.0, 600.0), 2.0), (1600, 1200));
+        assert_eq!(picture_size_for(frame(5000.0, 2000.0), 2.0), (8192, 3277));
     }
 
-    fn picture_size_of(frame: edged_macos::Frame, scale: f64) -> (u32, u32) {
-        let width = frame.width * scale;
-        let height = frame.height * scale;
-        let longest = width.max(height).max(1.0);
-        let fit = (MAX_SIDE / longest).min(1.0);
-        ((width * fit).round() as u32, (height * fit).round() as u32)
+    #[test]
+    fn picture_byte_accounting_scales_with_bgra_pixels() {
+        assert_eq!(picture_bytes(1000, 1000), 4_000_000);
+        assert!(picture_bytes(3840, 2160) < MAX_CACHE_BYTES);
     }
 }
